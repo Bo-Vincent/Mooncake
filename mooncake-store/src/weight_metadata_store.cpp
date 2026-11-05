@@ -694,7 +694,8 @@ WeightMetadataStore::PrepareUpdatePolicy(
                 ? std::optional<double>(request.policy.mixed_hot_ratio)
                 : std::nullopt;
         if (revision->second.policy != request.policy ||
-            request.policy.migration_mode != WeightMigrationMode::PINNED ||
+            (request.policy.migration_mode != WeightMigrationMode::PINNED &&
+             request.policy.migration_mode != WeightMigrationMode::AUTO) ||
             operation == operations_.end() ||
             operation->second.kind != WeightOperationKind::MIGRATING ||
             operation->second.fenced_metadata_generation !=
@@ -738,11 +739,26 @@ WeightMetadataStore::PrepareUpdatePolicy(
     next.policy = request.policy;
     ++next.metadata_generation;
     next.updated_at_ms = std::max(next.updated_at_ms, now_ms);
+    const bool at_preferred =
+        next.residency == next.policy.preferred_residency &&
+        (next.residency != WeightResidencyState::MIXED ||
+         next.observed_hot_ratio == next.policy.mixed_hot_ratio);
     std::optional<WeightResidencyOperation> operation;
-    if (next.policy.migration_mode == WeightMigrationMode::PINNED &&
+    const bool auto_migration =
+        next.availability == WeightAvailabilityState::READY &&
+        next.policy.migration_mode == WeightMigrationMode::AUTO &&
+        !at_preferred;
+    const bool pinned_migration =
+        next.policy.migration_mode == WeightMigrationMode::PINNED &&
         (next.availability != WeightAvailabilityState::READY ||
          next.residency != next.policy.preferred_residency ||
-         next.policy.preferred_residency == WeightResidencyState::MIXED)) {
+         next.policy.preferred_residency == WeightResidencyState::MIXED);
+    if (auto_migration || pinned_migration) {
+        if (next.policy.preferred_residency == WeightResidencyState::MIXED &&
+            next.affinity_count < 2) {
+            return tl::make_unexpected(
+                WeightManagementError::POLICY_UNSATISFIABLE);
+        }
         if (next_operation_id_ == 0 ||
             next_operation_id_ == std::numeric_limits<uint64_t>::max()) {
             return tl::make_unexpected(
