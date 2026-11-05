@@ -63,6 +63,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     tenant/quota_policy.cpp
     tenant/quota_policy_store.cpp
     weight_metadata_store.cpp
+    weight_residency_planner.cpp
     rpc_service.cpp
     master_admin_service.cpp
     offset_allocator.cpp
@@ -152,6 +153,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/shm_spdk_registration_config.cpp
     cold_write_journal.cpp
     file_storage.cpp
+    cold_write_journal.cpp
     config/client_host_identity_config.cpp
     ssd_prefetcher.cpp
     config/client_metric_config.cpp

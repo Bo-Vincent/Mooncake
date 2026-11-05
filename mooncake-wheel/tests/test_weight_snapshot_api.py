@@ -1,37 +1,40 @@
-"""Installed-wheel API checks for model-weight snapshot entry points."""
+"""Installed-wheel API checks for model-weight revision entry points."""
 
 from __future__ import annotations
 
 import unittest
-from unittest.mock import patch
 
 import mooncake.store as native_store
 from mooncake.reshard.weight.store import WeightStoreWriter
 
 
 class TestWeightSnapshotApi(unittest.TestCase):
-    def test_native_store_forwards_snapshot_factory(self) -> None:
-        store = native_store.MooncakeDistributedStore()
-        snapshot = object()
-        adapter = object()
-        expected = object()
+    def test_native_config_preserves_session_and_affinity_properties(self) -> None:
+        config = native_store.ReplicateConfig()
+        self.assertIsNone(config.session_ids)
+        self.assertIsNone(config.residency_affinity_ids)
+        config.session_ids = ["session"]
+        config.residency_affinity_ids = ["affinity"]
+        self.assertEqual(config.session_ids, ["session"])
+        self.assertEqual(config.residency_affinity_ids, ["affinity"])
+        config.residency_affinity_ids = None
+        self.assertIsNone(config.residency_affinity_ids)
+        self.assertEqual(config.session_ids, ["session"])
 
-        with patch(
-            "mooncake.reshard.weight.store.begin_weight_snapshot",
-            return_value=expected,
-        ) as factory:
-            result = store.begin_weight_snapshot(snapshot, adapter)
-
-        self.assertIs(result, expected)
-        self.assertEqual(factory.call_args.args[1:], (snapshot, adapter))
-        self.assertIsInstance(
-            factory.call_args.args[0], native_store.MooncakeDistributedStore
+    def test_native_weight_metadata_exposes_access_recency(self) -> None:
+        self.assertTrue(
+            hasattr(native_store.WeightRevisionMetadata, "last_accessed_at_ms")
         )
+
+    def test_native_store_has_no_weight_writer_shortcut(self) -> None:
+        store = native_store.MooncakeDistributedStore()
+
+        self.assertFalse(hasattr(store, "begin_weight_snapshot"))
+        self.assertFalse(hasattr(store, "begin_managed_weight_snapshot"))
 
     def test_weight_store_writer_replaces_parallelism_api(self) -> None:
         store = native_store.MooncakeDistributedStore()
 
-        self.assertTrue(callable(store.begin_weight_snapshot))
         self.assertTrue(issubclass(WeightStoreWriter, object))
 
         for name in (
