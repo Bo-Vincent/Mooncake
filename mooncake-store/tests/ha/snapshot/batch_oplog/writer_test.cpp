@@ -330,7 +330,9 @@ WeightMetadataSnapshot MakeWeightSnapshot(bool active) {
     metadata.metadata_generation = active ? 3 : 2;
     metadata.created_at_ms = 100;
     metadata.updated_at_ms = 200;
+    metadata.last_accessed_at_ms = 100;
     WeightMetadataSnapshot snapshot;
+    snapshot.lineages = std::vector<WeightLineageMetadata>{};
     snapshot.leases.push_back({
         .lease_id = 42,
         .identity = metadata.identity,
@@ -423,7 +425,10 @@ class BatchOpLogSnapshotWriterTest : public ::testing::Test {
                     if (lease.identity == metadata.identity) {
                         append(OpType::WEIGHT_LEASE_UPSERT,
                                MakeWeightLeaseMetadataKey(lease.lease_id),
-                               lease);
+                               WeightLeaseUpsertOp{
+                                   .lease = lease,
+                                   .last_accessed_at_ms =
+                                       metadata.last_accessed_at_ms});
                     }
                 }
                 if (metadata.operation_id.has_value()) {
@@ -1317,6 +1322,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
         .metadata_generation = 2,
         .created_at_ms = 100,
         .updated_at_ms = 102,
+        .last_accessed_at_ms = 100,
     };
     const WeightRevisionLease lease{
         .lease_id = 42,
@@ -1329,6 +1335,7 @@ TEST_F(BatchOpLogSnapshotWriterTest,
         .metadata = {metadata},
         .leases = {lease},
         .next_lease_id = 43,
+        .lineages = std::vector<WeightLineageMetadata>{},
     };
     auto capture = StartCapture(1, &expected);
     ASSERT_TRUE(capture);
@@ -1370,7 +1377,8 @@ TEST_F(BatchOpLogSnapshotWriterTest,
 
     auto renewed = lease;
     renewed.expires_at_ms = 2000;
-    const auto encoded_lease = struct_pack::serialize(renewed);
+    const auto encoded_lease = struct_pack::serialize(
+        WeightLeaseUpsertOp{.lease = renewed, .last_accessed_at_ms = 100});
     OpLogEntry renewal;
     renewal.sequence_id = 5;
     renewal.op_type = OpType::WEIGHT_LEASE_UPSERT;
