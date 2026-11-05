@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 
 import mooncake.store as native_store
-from mooncake.reshard.weight.store import WeightStoreWriter
+from mooncake.reshard.weight import WeightUpsertMode
+from mooncake.reshard.weight.store import WeightStore, WeightStoreWriter
 
 
 class TestWeightSnapshotApi(unittest.TestCase):
@@ -37,6 +38,12 @@ class TestWeightSnapshotApi(unittest.TestCase):
         store = native_store.MooncakeDistributedStore()
 
         self.assertTrue(callable(store.begin_weight_snapshot))
+        self.assertTrue(callable(WeightStore.weight_put))
+        self.assertTrue(callable(WeightStore.weight_upsert))
+        self.assertTrue(callable(WeightStore.weight_update_policy))
+        self.assertFalse(hasattr(WeightStore, "weight_update"))
+        self.assertEqual(int(WeightUpsertMode.PUT_FIRST), 0)
+        self.assertEqual(int(WeightUpsertMode.DELETE_FIRST), 1)
         self.assertTrue(issubclass(WeightStoreWriter, object))
 
         for name in (
