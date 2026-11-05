@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,7 +27,11 @@ class PendingWeightOffloadBackend : public WeightStoreBackend {
     std::vector<std::string> promotion_attempts;
     std::vector<std::string> removals;
 
+    WeightStoreMemoryPressure GetMemoryPressure() const override {
+        return {0.0, 1.0, 0.0, false};
+    }
     bool CanPublishWeightMutations() const override { return true; }
+    bool CanPublishWeightLineageMutations() const override { return true; }
     PromotionQueueResult PromoteWeightObject(const TenantId&,
                                              const std::string& key) override {
         promotion_attempts.push_back(key);
@@ -157,7 +162,11 @@ class WeightManagerReconciliationTest : public ::testing::Test {
     }
 
     PendingWeightOffloadBackend backend_;
-    WeightStoreManager manager_{backend_, 1, 1024};
+    WeightStoreManager manager_{
+        backend_,
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::MANUAL},
+        0, 1, 1024};
     WeightRevisionIdentity identity_;
     uint64_t operation_id_{0};
 };
@@ -292,7 +301,11 @@ TEST_F(WeightManagerReconciliationTest, DeleteUsesConfiguredMemberBudget) {
 
 TEST_F(WeightManagerReconciliationTest, DeleteBudgetCanExceedDefault) {
     PendingWeightOffloadBackend backend;
-    WeightStoreManager manager(backend, 65, 1024);
+    WeightStoreManager manager(
+        backend,
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::MANUAL},
+        0, 65, 1024);
     std::vector<WeightAffinityMappingEntry> layout;
     std::vector<std::string> payload_keys;
     for (int i = 0; i < 66; ++i) {
@@ -373,36 +386,20 @@ class WeightReconciliationTest : public MasterServiceTest {
                std::to_string(identity.weight_generation) + "/manifest";
     }
 
-    static BeginWeightImportRequest ImportRequest(
-        const WeightRevisionIdentity& identity, uint64_t payload_count,
-        uint64_t logical_bytes) {
-        return {
-            .identity = identity,
-            .expected_payload_count = payload_count,
-            .expected_logical_bytes = logical_bytes,
-            .policy =
-                WeightStoragePolicy{
-                    .preferred_residency = WeightResidencyState::HOT,
-                    .migration_mode = WeightMigrationMode::MANUAL},
-            .affinity_summary = {.affinity_count = 1,
-                                 .affinity_digest = std::string(64, 'c')},
-        };
-    }
-
-    WeightRevisionMetadata PublishReady(MasterService& service,
-                                        const UUID& client_id,
-                                        std::string revision) {
+    WeightRevisionMetadata PublishReady(
+        MasterService& service, const UUID& client_id, std::string revision,
+        WeightStoragePolicy policy = {
+            .preferred_residency = WeightResidencyState::HOT,
+            .mixed_hot_ratio = 0.5,
+            .migration_mode = WeightMigrationMode::MANUAL,
+        }) {
         const auto identity = Identity(std::move(revision));
         auto importing = service.BeginWeightImport(BeginWeightImportRequest{
             .identity = identity,
             .payload_group_id = {},
             .expected_payload_count = 1,
             .expected_logical_bytes = 1024,
-            .policy =
-                WeightStoragePolicy{
-                    .preferred_residency = WeightResidencyState::HOT,
-                    .migration_mode = WeightMigrationMode::MANUAL,
-                },
+            .policy = policy,
             .affinity_summary =
                 WeightAffinitySummary{
                     .affinity_count = 1,
@@ -506,6 +503,200 @@ class WeightReconciliationTest : public MasterServiceTest {
         EXPECT_EQ(WeightAvailabilityState::DEGRADED,
                   observed->metadata.availability);
     }
+
+    void CheckPublicPayloadLoss(size_t lost_payloads, bool start_cold,
+                                WeightResidencyState expected_residency,
+                                double expected_hot_ratio,
+                                bool lose_completed_member = false) {
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        config.offload_config.enable_offload = start_cold;
+        config.offload_config.offload_on_evict = start_cold;
+        MasterService service(config);
+        const auto context = PrepareSimpleSegment(service);
+        if (start_cold) {
+            ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
+        }
+        const auto identity = Identity("step-public-payload-loss");
+        const std::vector<std::string> payload_keys{"payload-a", "payload-b"};
+        const auto importing =
+            service.BeginWeightImport(BeginWeightImportRequest{
+                .identity = identity,
+                .expected_payload_count = 2,
+                .expected_logical_bytes = 2048,
+                .policy =
+                    WeightStoragePolicy{
+                        .preferred_residency = WeightResidencyState::HOT,
+                        .mixed_hot_ratio = 0.5,
+                        .migration_mode = WeightMigrationMode::MANUAL,
+                    },
+                .affinity_summary =
+                    WeightAffinitySummary{
+                        .affinity_count = 2,
+                        .affinity_digest = ComputeWeightAffinityMappingSha256(
+                            {{"payload-a", 1024, "affinity-payload-a"},
+                             {"payload-b", 1024, "affinity-payload-b"}}),
+                    },
+            });
+        ASSERT_TRUE(importing.has_value());
+        ReplicateConfig put_config;
+        put_config.replica_num = 1;
+        put_config.with_hard_pin = true;
+        put_config.group_ids =
+            std::vector<std::string>{importing->manifest.payload_group_id};
+        put_config.data_type = ObjectDataType::WEIGHT;
+        for (const auto& key : payload_keys) {
+            put_config.residency_affinity_ids =
+                std::vector<std::string>{"affinity-" + key};
+            PutCompletedObject(service, context.client_id, key, put_config,
+                               1024);
+        }
+        put_config.data_type = ObjectDataType::METADATA;
+        put_config.residency_affinity_ids.reset();
+        PutCompletedObject(service, context.client_id, ManifestKey(identity),
+                           put_config, 128);
+        const auto ready = service.CommitWeightImport(CommitWeightImportRequest{
+            .identity = identity,
+            .expected_metadata_generation = importing->metadata_generation,
+            .manifest =
+                WeightManifestReference{
+                    .manifest_key = ManifestKey(identity),
+                    .manifest_sha256 = std::string(64, 'a'),
+                    .payload_group_id = importing->manifest.payload_group_id,
+                    .payload_keys_sha256 =
+                        ComputeWeightPayloadKeysSha256(payload_keys),
+                    .payload_count = 2,
+                    .logical_bytes = 2048,
+                },
+        });
+        ASSERT_TRUE(ready.has_value());
+
+        if (start_cold) {
+            const auto started = service.StartWeightResidencyOperation(
+                StartWeightResidencyOperationRequest{
+                    .identity = identity,
+                    .expected_metadata_generation = ready->metadata_generation,
+                    .target_residency = WeightResidencyState::COLD,
+                    .mixed_hot_ratio = std::nullopt,
+                });
+            ASSERT_TRUE(started.has_value());
+            ASSERT_TRUE(service.ReconcileWeightRevision(
+                ReconcileWeightRevisionRequest{.identity = identity}));
+            const auto tasks =
+                service.OffloadObjectHeartbeat(context.client_id, true);
+            ASSERT_TRUE(tasks.has_value());
+            ASSERT_EQ(2u, tasks->size());
+            if (lose_completed_member) {
+                const auto completed_task = tasks->front();
+                StorageObjectMetadata completed_metadata{};
+                completed_metadata.key_size = completed_task.key.size();
+                completed_metadata.data_size = completed_task.size;
+                completed_metadata.transport_endpoint = "test_segment";
+                ASSERT_TRUE(service.NotifyOffloadSuccess(
+                    context.client_id, {completed_task}, {completed_metadata}));
+                const auto partial = service.ReconcileWeightRevision(
+                    ReconcileWeightRevisionRequest{.identity = identity});
+                ASSERT_TRUE(partial.has_value());
+                ASSERT_TRUE(partial->operation_id.has_value());
+                ASSERT_EQ(WeightAvailabilityState::READY,
+                          partial->availability);
+                ASSERT_EQ(WeightResidencyState::MIXED, partial->residency);
+                ASSERT_DOUBLE_EQ(0.5, partial->observed_hot_ratio);
+                const auto before =
+                    service.QueryWeightOperation(QueryWeightOperationRequest{
+                        .operation_id = started->operation_id,
+                    });
+                ASSERT_TRUE(before.has_value());
+                ASSERT_EQ(1u, before->processed_units);
+                ASSERT_EQ(1024u, before->processed_bytes);
+                ASSERT_EQ(2u, before->total_units);
+                ASSERT_EQ(2048u, before->total_bytes);
+                ASSERT_NE("completed", before->message);
+                const auto cleared = service.BatchReplicaClear(
+                    {completed_task.key}, context.client_id, "");
+                ASSERT_TRUE(cleared.has_value());
+                ASSERT_EQ(std::vector<std::string>{completed_task.key},
+                          *cleared);
+                ASSERT_FALSE(
+                    service.ExistKey(completed_task.key, TenantId::Default())
+                        .value_or(true));
+                const auto remaining_key = completed_task.key == payload_keys[0]
+                                               ? payload_keys[1]
+                                               : payload_keys[0];
+                ASSERT_TRUE(service.ExistKey(remaining_key, TenantId::Default())
+                                .value_or(false));
+                const auto reconciled = service.ReconcileWeightRevision(
+                    ReconcileWeightRevisionRequest{.identity = identity});
+                EXPECT_TRUE(reconciled.has_value());
+                const auto after = service.GetWeightRevision(
+                    GetWeightRevisionRequest{.identity = identity});
+                ASSERT_TRUE(after.has_value());
+                EXPECT_EQ(WeightAvailabilityState::DEGRADED,
+                          after->metadata.availability);
+                EXPECT_EQ(expected_residency, after->metadata.residency);
+                EXPECT_DOUBLE_EQ(expected_hot_ratio,
+                                 after->metadata.observed_hot_ratio);
+                EXPECT_EQ(started->operation_id, after->metadata.operation_id);
+                const auto operation =
+                    service.QueryWeightOperation(QueryWeightOperationRequest{
+                        .operation_id = started->operation_id,
+                    });
+                ASSERT_TRUE(operation.has_value());
+                EXPECT_EQ(before->processed_units, operation->processed_units);
+                EXPECT_EQ(before->processed_bytes, operation->processed_bytes);
+                EXPECT_EQ(before->cursor, operation->cursor);
+                EXPECT_NE("completed", operation->message);
+                EXPECT_EQ(after->metadata.metadata_generation,
+                          operation->fenced_metadata_generation);
+                return;
+            }
+            std::vector<StorageObjectMetadata> disk_metadata;
+            for (const auto& task : *tasks) {
+                ASSERT_TRUE(task.key == payload_keys[0] ||
+                            task.key == payload_keys[1]);
+                StorageObjectMetadata metadata{};
+                metadata.key_size = task.key.size();
+                metadata.data_size = task.size;
+                metadata.transport_endpoint = "test_segment";
+                disk_metadata.push_back(std::move(metadata));
+            }
+            ASSERT_TRUE(service.NotifyOffloadSuccess(context.client_id, *tasks,
+                                                     disk_metadata));
+            const auto cold = service.ReconcileWeightRevision(
+                ReconcileWeightRevisionRequest{.identity = identity});
+            ASSERT_TRUE(cold.has_value());
+            ASSERT_EQ(WeightAvailabilityState::READY, cold->availability);
+            ASSERT_EQ(WeightResidencyState::COLD, cold->residency);
+            ASSERT_FALSE(cold->operation_id.has_value());
+        }
+
+        const std::vector<std::string> removed_keys(
+            payload_keys.begin(), payload_keys.begin() + lost_payloads);
+        const auto cleared =
+            service.BatchReplicaClear(removed_keys, context.client_id, "");
+        ASSERT_TRUE(cleared.has_value());
+        ASSERT_EQ(lost_payloads, cleared->size());
+        for (const auto& key : removed_keys) {
+            EXPECT_FALSE(
+                service.ExistKey(key, TenantId::Default()).value_or(true));
+        }
+        for (size_t i = lost_payloads; i < payload_keys.size(); ++i) {
+            EXPECT_TRUE(service.ExistKey(payload_keys[i], TenantId::Default())
+                            .value_or(false));
+        }
+        EXPECT_TRUE(service.ExistKey(ManifestKey(identity), TenantId::Default())
+                        .value_or(false));
+        const auto reconciled = service.ReconcileWeightRevision(
+            ReconcileWeightRevisionRequest{.identity = identity});
+        ASSERT_TRUE(reconciled.has_value());
+        EXPECT_EQ(WeightAvailabilityState::DEGRADED, reconciled->availability);
+        EXPECT_EQ(expected_residency, reconciled->residency);
+        EXPECT_DOUBLE_EQ(expected_hot_ratio, reconciled->observed_hot_ratio);
+        const auto view = service.GetWeightRevision(
+            GetWeightRevisionRequest{.identity = identity});
+        ASSERT_TRUE(view.has_value());
+        EXPECT_EQ(*reconciled, view->metadata);
+    }
 };
 
 TEST_F(WeightReconciliationTest, ConfiguredIdleTimeoutControlsAbandonment) {
@@ -513,8 +704,21 @@ TEST_F(WeightReconciliationTest, ConfiguredIdleTimeoutControlsAbandonment) {
                       .set_weight_import_idle_timeout_ms(50)
                       .build();
     MasterService service(config);
-    const auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("configured-idle"), 1, 1024));
+    const auto importing = service.BeginWeightImport({
+        .identity = Identity("configured-idle"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     MasterServiceTestPeer(service).RunWeightReconciliationForTesting(
         importing->updated_at_ms + 100, 32);
@@ -530,15 +734,27 @@ TEST_F(WeightReconciliationTest, ConfiguredIdleTimeoutControlsAbandonment) {
 TEST_F(WeightReconciliationTest, AcceptedPutStartRefreshesImportInactivity) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("active-start"), 1, 1024));
+    const auto importing = service.BeginWeightImport({
+        .identity = Identity("active-start"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
+    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
     ASSERT_TRUE(service.PutStart(context.client_id, "active-start-payload",
@@ -555,14 +771,26 @@ TEST_F(WeightReconciliationTest, AcceptedPutStartRefreshesImportInactivity) {
 TEST_F(WeightReconciliationTest, AcceptedPutEndRefreshesImportInactivity) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("active-end"), 1, 1024));
+    const auto importing = service.BeginWeightImport({
+        .identity = Identity("active-end"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
+    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
     ASSERT_TRUE(service.PutStart(context.client_id, "active-end-payload",
@@ -587,14 +815,26 @@ TEST_F(WeightReconciliationTest,
        UpsertWithExplicitGroupRefreshesImportInactivity) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("active-upsert"), 1, 1024));
+    const auto importing = service.BeginWeightImport({
+        .identity = Identity("active-upsert"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
+    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
     PutCompletedObject(service, context.client_id, "active-upsert-payload",
@@ -653,16 +893,28 @@ TEST_F(WeightReconciliationTest,
        UpsertWithInheritedManagedGroupRejectsDeleting) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("upsert-deleting"), 1, 1024));
+    const auto importing = service.BeginWeightImport({
+        .identity = Identity("upsert-deleting"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
     PutCompletedObject(service, context.client_id, "upsert-deleting-payload",
                        config, 1024);
     const auto deleting = service.AbortWeightImport({
@@ -710,16 +962,28 @@ TEST_F(WeightReconciliationTest,
        UpsertWithInheritedManagedGroupRejectsImporting) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("upsert-importing"), 1, 1024));
+    const auto importing = service.BeginWeightImport({
+        .identity = Identity("upsert-importing"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
     PutCompletedObject(service, context.client_id, "upsert-importing-payload",
                        config, 1024);
     config.group_ids.reset();
@@ -745,8 +1009,21 @@ TEST_F(WeightReconciliationTest,
         const auto context = PrepareSimpleSegment(service);
         const auto ready =
             PublishReady(service, context.client_id, "upsert-original");
-        const auto importing = service.BeginWeightImport(
-            ImportRequest(Identity("upsert-other"), 1, 1024));
+        const auto importing = service.BeginWeightImport({
+            .identity = Identity("upsert-other"),
+            .expected_payload_count = 1,
+            .expected_logical_bytes = 1024,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 1,
+                    .affinity_digest = std::string(64, 'c'),
+                },
+        });
         ASSERT_TRUE(importing);
         const auto key =
             manifest ? ManifestKey(ready.identity) : "upsert-original-payload";
@@ -812,14 +1089,27 @@ TEST_F(WeightReconciliationTest,
        RetriesAndRejectedWritesDoNotRefreshInactivity) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
-    const auto request = ImportRequest(Identity("idle-retries"), 1, 1024);
+    const BeginWeightImportRequest request{
+        .identity = Identity("idle-retries"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    };
     const auto importing = service.BeginWeightImport(request);
     ASSERT_TRUE(importing);
     ReplicateConfig config;
     config.replica_num = 1;
     config.data_type = ObjectDataType::WEIGHT;
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
+    config.residency_affinity_ids = std::vector<std::string>{"affinity-a"};
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
     PutCompletedObject(service, context.client_id, "idle-retries-payload",
@@ -870,8 +1160,21 @@ TEST_F(WeightReconciliationTest, UnreadableMemberDoesNotChangeHotResidency) {
 
 TEST_F(WeightReconciliationTest, RestoredImportGetsFullInactivityGrace) {
     MasterService service;
-    auto importing = service.BeginWeightImport(
-        ImportRequest(Identity("restored-import"), 1, 1024));
+    auto importing = service.BeginWeightImport({
+        .identity = Identity("restored-import"),
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary =
+            WeightAffinitySummary{
+                .affinity_count = 1,
+                .affinity_digest = std::string(64, 'c'),
+            },
+    });
     ASSERT_TRUE(importing);
     auto snapshot =
         MasterServiceTestPeer::WeightManager(service).ExportSnapshot();
@@ -887,12 +1190,83 @@ TEST_F(WeightReconciliationTest, RestoredImportGetsFullInactivityGrace) {
     EXPECT_EQ(WeightAvailabilityState::IMPORTING,
               restored->metadata.availability);
 }
+TEST_F(WeightReconciliationTest,
+       PublicMemberLossDuringColdMigrationBecomesDegraded) {
+    for (const bool lose_manifest : {true, false}) {
+        SCOPED_TRACE(lose_manifest ? "manifest loss" : "payload loss");
+        MasterServiceConfig config;
+        config.default_kv_lease_ttl = 0;
+        config.offload_config.enable_offload = true;
+        config.offload_config.offload_on_evict = true;
+        MasterService service(config);
+        const auto context = PrepareSimpleSegment(service);
+        ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
+        const auto ready = PublishReady(service, context.client_id,
+                                        "step-active-migration-loss");
+        const auto started = service.StartWeightResidencyOperation(
+            StartWeightResidencyOperationRequest{
+                .identity = ready.identity,
+                .expected_metadata_generation = ready.metadata_generation,
+                .target_residency = WeightResidencyState::COLD,
+                .mixed_hot_ratio = std::nullopt,
+            });
+        ASSERT_TRUE(started.has_value());
+        const auto lost_key = lose_manifest
+                                  ? ManifestKey(ready.identity)
+                                  : ready.identity.revision + "-payload";
+        const auto cleared =
+            service.BatchReplicaClear({lost_key}, context.client_id, "");
+        ASSERT_TRUE(cleared.has_value());
+        ASSERT_EQ(std::vector<std::string>{lost_key}, *cleared);
+        ASSERT_FALSE(
+            service.ExistKey(lost_key, TenantId::Default()).value_or(true));
+        const auto reconciled = service.ReconcileWeightRevision(
+            ReconcileWeightRevisionRequest{.identity = ready.identity});
+        EXPECT_TRUE(reconciled.has_value());
+        const auto view = service.GetWeightRevision(
+            GetWeightRevisionRequest{.identity = ready.identity});
+        ASSERT_TRUE(view.has_value());
+        EXPECT_EQ(WeightAvailabilityState::DEGRADED,
+                  view->metadata.availability);
+        EXPECT_EQ(lose_manifest ? WeightResidencyState::HOT
+                                : WeightResidencyState::ABSENT,
+                  view->metadata.residency);
+        EXPECT_DOUBLE_EQ(lose_manifest ? 1.0 : 0.0,
+                         view->metadata.observed_hot_ratio);
+        ASSERT_TRUE(view->metadata.operation_id.has_value());
+        EXPECT_EQ(started->operation_id, *view->metadata.operation_id);
+        const auto operation =
+            service.QueryWeightOperation(QueryWeightOperationRequest{
+                .operation_id = started->operation_id,
+            });
+        ASSERT_TRUE(operation.has_value());
+        EXPECT_EQ(WeightOperationKind::MIGRATING, operation->kind);
+        EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+        EXPECT_NE("completed", operation->message);
+    }
+}
+
+TEST_F(WeightReconciliationTest,
+       PublicCompletedMigrationMemberLossStillUpdatesAvailability) {
+    CheckPublicPayloadLoss(1, true, WeightResidencyState::MIXED, 0.5, true);
+}
+
 TEST_F(WeightReconciliationTest, RevisionWindowsAdvancePastExaminedRows) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
     for (const auto& revision : {"00-fresh-import", "01-fresh-import"}) {
-        ASSERT_TRUE(service.BeginWeightImport(
-            ImportRequest(Identity(revision), 1, 1024)));
+        const auto importing = service.BeginWeightImport({
+            .identity = Identity(revision),
+            .expected_payload_count = 1,
+            .expected_logical_bytes = 1024,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL},
+            .affinity_summary = {.affinity_count = 1,
+                                 .affinity_digest = std::string(64, 'c')},
+        });
+        ASSERT_TRUE(importing) << static_cast<int>(importing.error());
     }
     std::vector<WeightRevisionIdentity> identities;
     uint64_t now_ms = 0;
@@ -919,6 +1293,69 @@ TEST_F(WeightReconciliationTest, RevisionWindowsAdvancePastExaminedRows) {
     }
 }
 
+TEST_F(WeightReconciliationTest,
+       UnboundedReconcileCompletesAbortedImportDelete) {
+    MasterService service;
+    const auto context = PrepareSimpleSegment(service);
+    const auto identity = Identity("unbounded-delete");
+    const auto importing = service.BeginWeightImport({
+        .identity = identity,
+        .expected_payload_count = 1,
+        .expected_logical_bytes = 1024,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest = std::string(64, 'c')},
+    });
+    ASSERT_TRUE(importing) << static_cast<int>(importing.error());
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.with_hard_pin = true;
+    config.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    config.residency_affinity_ids =
+        std::vector<std::string>{"unbounded-affinity"};
+    config.data_type = ObjectDataType::WEIGHT;
+    PutCompletedObject(service, context.client_id, "unbounded-delete-payload",
+                       config, 1024);
+    config.residency_affinity_ids.reset();
+    config.data_type = ObjectDataType::METADATA;
+    PutCompletedObject(service, context.client_id, ManifestKey(identity),
+                       config, 128);
+    ASSERT_TRUE(service.AbortWeightImport({
+        .identity = identity,
+        .expected_metadata_generation = importing->metadata_generation,
+    }));
+    const auto deleted =
+        service.ReconcileWeightRevision({.identity = identity});
+    ASSERT_TRUE(deleted);
+    EXPECT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
+    for (const auto& key :
+         {std::string("unbounded-delete-payload"), ManifestKey(identity)}) {
+        const auto exists = service.ExistKey(key, TenantId::Default());
+        ASSERT_TRUE(exists);
+        EXPECT_FALSE(*exists) << key;
+    }
+    const auto retried =
+        service.ReconcileWeightRevision({.identity = identity});
+    ASSERT_TRUE(retried);
+    EXPECT_EQ(*deleted, *retried);
+}
+
+TEST_F(WeightReconciliationTest, PublicPayloadLossRetainsPartialHotCoverage) {
+    CheckPublicPayloadLoss(1, false, WeightResidencyState::MIXED, 0.5);
+}
+
+TEST_F(WeightReconciliationTest, PublicPayloadLossRetainsColdResidency) {
+    CheckPublicPayloadLoss(1, true, WeightResidencyState::COLD, 0.0);
+}
+
+TEST_F(WeightReconciliationTest, PublicAllPayloadLossBecomesAbsent) {
+    CheckPublicPayloadLoss(2, false, WeightResidencyState::ABSENT, 0.0);
+}
+
 TEST_F(WeightReconciliationTest, ExpiredLeaseTrafficLeavesRevisionBudget) {
     CheckContinuousLeaseTraffic(2);
 }
@@ -943,47 +1380,9 @@ TEST_F(WeightReconciliationTest, UnitBudgetWithoutLeasesDoesRevisionWork) {
               observed->metadata.availability);
 }
 
-TEST_F(WeightReconciliationTest,
-       UnboundedReconcileCompletesAbortedImportDelete) {
-    MasterService service;
-    const auto context = PrepareSimpleSegment(service);
-    const auto identity = Identity("unbounded-delete");
-    const auto importing =
-        service.BeginWeightImport(ImportRequest(identity, 1, 1024));
-    ASSERT_TRUE(importing);
-    ReplicateConfig config;
-    config.replica_num = 1;
-    config.with_hard_pin = true;
-    config.group_ids =
-        std::vector<std::string>{importing->manifest.payload_group_id};
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
-    config.data_type = ObjectDataType::WEIGHT;
-    PutCompletedObject(service, context.client_id, "unbounded-delete-payload",
-                       config, 1024);
-    config.data_type = ObjectDataType::METADATA;
-    config.residency_affinity_ids.reset();
-    PutCompletedObject(service, context.client_id, ManifestKey(identity),
-                       config, 128);
-    ASSERT_TRUE(service.AbortWeightImport({
-        .identity = identity,
-        .expected_metadata_generation = importing->metadata_generation,
-    }));
-    const auto deleted =
-        service.ReconcileWeightRevision({.identity = identity});
-    ASSERT_TRUE(deleted);
-    EXPECT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
-    for (const auto& key :
-         {std::string("unbounded-delete-payload"), ManifestKey(identity)}) {
-        const auto exists = service.ExistKey(key, TenantId::Default());
-        ASSERT_TRUE(exists);
-        EXPECT_FALSE(*exists) << key;
-    }
-    const auto retried =
-        service.ReconcileWeightRevision({.identity = identity});
-    ASSERT_TRUE(retried);
-    EXPECT_EQ(*deleted, *retried);
-}
+
+
+
 
 TEST_F(WeightReconciliationTest, ExpiresLeasesAndAbortsAbandonedImports) {
     MasterService service;
@@ -1098,6 +1497,44 @@ TEST_F(WeightReconciliationTest, WorkLimitBoundsAbandonedImportTransitions) {
     EXPECT_EQ(1, importing);
 }
 
+TEST_F(WeightReconciliationTest,
+       PublicManifestReplicaClearReconcilesToDegraded) {
+    auto config =
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(100).build();
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    const auto ready =
+        PublishReady(service, context.client_id, "step-public-manifest-clear");
+    const auto manifest_key = ManifestKey(ready.identity);
+    const auto payload_key = ready.identity.revision + "-payload";
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool cleared = false;
+    do {
+        const auto result =
+            service.BatchReplicaClear({manifest_key}, context.client_id, "");
+        ASSERT_TRUE(result.has_value());
+        cleared = result->size() == 1 && result->front() == manifest_key;
+        if (!cleared) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    } while (!cleared && std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(cleared);
+    EXPECT_FALSE(
+        service.ExistKey(manifest_key, TenantId::Default()).value_or(true));
+    EXPECT_TRUE(
+        service.ExistKey(payload_key, TenantId::Default()).value_or(false));
+    const auto reconciled = service.ReconcileWeightRevision(
+        ReconcileWeightRevisionRequest{.identity = ready.identity});
+    EXPECT_TRUE(reconciled.has_value());
+    const auto view = service.GetWeightRevision(
+        GetWeightRevisionRequest{.identity = ready.identity});
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(WeightAvailabilityState::DEGRADED, view->metadata.availability);
+    EXPECT_EQ(WeightResidencyState::HOT, view->metadata.residency);
+    EXPECT_DOUBLE_EQ(1.0, view->metadata.observed_hot_ratio);
+}
+
 TEST_F(WeightReconciliationTest, MissingPayloadOrManifestBecomesDegraded) {
     MasterService service;
     [[maybe_unused]] const auto context = PrepareSimpleSegment(service);
@@ -1139,17 +1576,29 @@ TEST_F(WeightReconciliationTest, MemberBudgetBoundsDeletionAndResumes) {
     MasterService service;
     const auto context = PrepareSimpleSegment(service);
     const auto identity = Identity("bounded-delete");
-    auto importing =
-        service.BeginWeightImport(ImportRequest(identity, 2, 2048));
+    const std::vector<WeightAffinityMappingEntry> layout{
+        {"bounded-a", 1024, "delete-unit"}, {"bounded-b", 1024, "delete-unit"}};
+    auto importing = service.BeginWeightImport({
+        .identity = identity,
+        .expected_payload_count = 2,
+        .expected_logical_bytes = 2048,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL},
+        .affinity_summary = {.affinity_count = 1,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(layout)},
+        .payload_layout = layout,
+    });
     ASSERT_TRUE(importing);
     ReplicateConfig config;
     config.replica_num = 1;
     config.with_hard_pin = true;
     config.group_ids =
         std::vector<std::string>{importing->manifest.payload_group_id};
-    config.residency_affinity_ids =
-        std::vector<std::string>{"affinity-" + importing->identity.revision};
     config.data_type = ObjectDataType::WEIGHT;
+    config.residency_affinity_ids = std::vector<std::string>{"delete-unit"};
     PutCompletedObject(service, context.client_id, "bounded-a", config, 1024);
     PutCompletedObject(service, context.client_id, "bounded-b", config, 1024);
     config.data_type = ObjectDataType::METADATA;
@@ -1189,17 +1638,31 @@ TEST_F(WeightReconciliationTest, MemberBudgetIsSharedAcrossRevisions) {
     std::vector<std::string> keys;
     for (const auto& revision : {"shared-a", "shared-b"}) {
         const auto identity = Identity(revision);
-        const auto importing =
-            service.BeginWeightImport(ImportRequest(identity, 2, 2048));
+        const std::vector<WeightAffinityMappingEntry> layout{
+            {std::string(revision) + "0", 1024, "delete-unit"},
+            {std::string(revision) + "1", 1024, "delete-unit"}};
+        const auto importing = service.BeginWeightImport({
+            .identity = identity,
+            .expected_payload_count = 2,
+            .expected_logical_bytes = 2048,
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL},
+            .affinity_summary = {.affinity_count = 1,
+                                 .affinity_digest =
+                                     ComputeWeightAffinityMappingSha256(
+                                         layout)},
+            .payload_layout = layout,
+        });
         ASSERT_TRUE(importing);
         ReplicateConfig config;
         config.replica_num = 1;
         config.with_hard_pin = true;
         config.group_ids =
             std::vector<std::string>{importing->manifest.payload_group_id};
-        config.residency_affinity_ids = std::vector<std::string>{
-            "affinity-" + importing->identity.revision};
         config.data_type = ObjectDataType::WEIGHT;
+        config.residency_affinity_ids = std::vector<std::string>{"delete-unit"};
         for (int i = 0; i < 2; ++i) {
             keys.push_back(std::string(revision) + std::to_string(i));
             PutCompletedObject(service, context.client_id, keys.back(), config,
@@ -1227,6 +1690,115 @@ TEST_F(WeightReconciliationTest, MemberBudgetIsSharedAcrossRevisions) {
         const auto exists = service.ExistKey(key, TenantId::Default());
         EXPECT_FALSE(exists && *exists);
     }
+}
+
+TEST_F(WeightReconciliationTest,
+       MemberBudgetWaitsForWholeAffinityDurabilityAndResumes) {
+    MasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.offload_config.enable_offload = true;
+    config.offload_config.offload_on_evict = true;
+    MasterService service(config);
+    const auto context = PrepareSimpleSegment(service);
+    ASSERT_TRUE(service.MountLocalDiskSegment(context.client_id, true));
+    const auto identity = Identity("bounded-affinity");
+    const std::vector<std::string> keys{"unit-a-1", "unit-a-2", "unit-b-1",
+                                        "unit-b-2"};
+    const auto importing = service.BeginWeightImport({
+        .identity = identity,
+        .expected_payload_count = 4,
+        .expected_logical_bytes = 4096,
+        .policy =
+            WeightStoragePolicy{
+                .preferred_residency = WeightResidencyState::HOT,
+                .migration_mode = WeightMigrationMode::MANUAL,
+            },
+        .affinity_summary = {.affinity_count = 2,
+                             .affinity_digest =
+                                 ComputeWeightAffinityMappingSha256(
+                                     {{keys[0], 1024, "unit-a"},
+                                      {keys[1], 1024, "unit-a"},
+                                      {keys[2], 1024, "unit-b"},
+                                      {keys[3], 1024, "unit-b"}})},
+    });
+    ASSERT_TRUE(importing);
+    ReplicateConfig put;
+    put.replica_num = 1;
+    put.with_hard_pin = true;
+    put.group_ids =
+        std::vector<std::string>{importing->manifest.payload_group_id};
+    put.data_type = ObjectDataType::WEIGHT;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        put.residency_affinity_ids =
+            std::vector<std::string>{i < 2 ? "unit-a" : "unit-b"};
+        PutCompletedObject(service, context.client_id, keys[i], put, 1024);
+    }
+    put.data_type = ObjectDataType::METADATA;
+    put.residency_affinity_ids.reset();
+    PutCompletedObject(service, context.client_id, ManifestKey(identity), put,
+                       128);
+    const auto ready = service.CommitWeightImport({
+        .identity = identity,
+        .expected_metadata_generation = importing->metadata_generation,
+        .manifest = {.manifest_key = ManifestKey(identity),
+                     .manifest_sha256 = std::string(64, 'a'),
+                     .payload_group_id = importing->manifest.payload_group_id,
+                     .payload_keys_sha256 =
+                         ComputeWeightPayloadKeysSha256(keys),
+                     .payload_count = 4,
+                     .logical_bytes = 4096},
+    });
+    ASSERT_TRUE(ready);
+    const auto operation = service.StartWeightResidencyOperation({
+        .identity = identity,
+        .expected_metadata_generation = ready->metadata_generation,
+        .target_residency = WeightResidencyState::COLD,
+        .mixed_hot_ratio = std::nullopt,
+    });
+    ASSERT_TRUE(operation);
+    const auto has_memory = [&](const std::string& key) {
+        const auto replicas =
+            service.GetReplicaListForAdmin(key, TenantId::Default());
+        EXPECT_TRUE(replicas);
+        return replicas &&
+               std::any_of(replicas->replicas.begin(), replicas->replicas.end(),
+                           [](const auto& replica) {
+                               return replica.is_memory_replica();
+                           });
+    };
+    for (size_t round = 0; round < keys.size(); ++round) {
+        MasterServiceTestPeer(service).RunWeightReconciliationForTesting(
+            operation->started_at_ms + 1 + round, 1);
+        const auto tasks =
+            service.OffloadObjectHeartbeat(context.client_id, true);
+        ASSERT_TRUE(tasks);
+        ASSERT_EQ(1u, tasks->size());
+        EXPECT_EQ(keys[round], tasks->front().key);
+        // A partial cold affinity must retain every memory replica.
+        for (const auto& key : keys) EXPECT_TRUE(has_memory(key)) << key;
+        StorageObjectMetadata metadata{};
+        metadata.key_size = tasks->front().key.size();
+        metadata.data_size = tasks->front().size;
+        metadata.transport_endpoint = "test_segment";
+        ASSERT_TRUE(service.NotifyOffloadSuccess(context.client_id, *tasks,
+                                                 {metadata}));
+    }
+    for (size_t round = 0; round < keys.size(); ++round) {
+        MasterServiceTestPeer(service).RunWeightReconciliationForTesting(
+            operation->started_at_ms + 1 + keys.size() + round, 1);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            EXPECT_EQ(i > round, has_memory(keys[i])) << keys[i];
+        }
+    }
+    const auto view = service.GetWeightRevision({.identity = identity});
+    ASSERT_TRUE(view);
+    EXPECT_EQ(WeightResidencyState::COLD, view->metadata.residency);
+    EXPECT_FALSE(view->metadata.operation_id.has_value());
+    const auto manifest =
+        service.GetReplicaList(ManifestKey(identity), TenantId::Default());
+    ASSERT_TRUE(manifest);
+    ASSERT_FALSE(manifest->replicas.empty());
+    EXPECT_TRUE(manifest->replicas.front().is_memory_replica());
 }
 
 TEST_F(WeightReconciliationTest, ProjectsLeaseAndOperationMetrics) {
