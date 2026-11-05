@@ -83,3 +83,16 @@ The native Store writer uses group semantics to keep payload, manifest, and
 transaction-control objects in their declared groups. It requires a Mooncake wheel
 whose `ReplicateConfig` exposes `group_ids` (the API introduced by PR #3000).
 The adapter rejects an older binding before Store I/O starts.
+
+## Managed Revision Publication
+
+On the C++ backend, `WeightStore.weight_put(descriptor, adapter, policy=...)`
+uses the same planner and starts an import with the Master. The plan records
+the revision identity, metadata generation and Store-issued
+`payload_group_id`. The writer uses that group for the payloads and manifest.
+
+After all `weight_put_tensor` calls succeed, `commit()` publishes the manifest
+and calls `CommitWeightImport`. The Master validates the group and records
+`READY` with the observed HOT, COLD or MIXED placement. On restore,
+`weight_get(identity, ...)` verifies the manifest under a revision lease.
+See [Weight Management Architecture](weight-management.md).
