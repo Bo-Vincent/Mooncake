@@ -4,6 +4,7 @@ import json
 from itertools import product
 from math import prod
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,15 +24,50 @@ from mooncake.reshard.weight import (
     flat_interval_fragments,
     plan_placement_transfer,
     plan_placement_transfer_to_local_target,
-    plan_weight_upload,
     plan_stored_transfer_to_target_placement,
 )
 from model_weight_store.helpers import (
     RuntimeInputs,
     make_weight_store,
-    upload_all,
-    load_all,
+    allocation_guards_for_bindings,
 )
+
+from mooncake.reshard.weight._store import backend
+from model_weight_store.conftest import NativeMappingEntryDouble
+from model_weight_store.test_managed_revision import ManagedInMemoryStore
+from model_weight_store.test_snapshot_writer import (
+    _SnapshotAdapter,
+    _snapshot_descriptor,
+)
+
+
+@pytest.fixture(autouse=True)
+def native_mapping_constructor(monkeypatch):
+    original = backend.import_module
+
+    def import_module(name):
+        if name == "mooncake.store":
+            return SimpleNamespace(WeightAffinityMappingEntry=NativeMappingEntryDouble)
+        return original(name)
+
+    monkeypatch.setattr(backend, "import_module", import_module)
+
+
+def managed_writer(placement, bindings):
+    source = RuntimeInputs(placement, bindings)
+    _, store = make_weight_store(ManagedInMemoryStore())
+    writer = store.weight_put(
+        _snapshot_descriptor(source), _SnapshotAdapter(source), tenant_id="tenant-a"
+    )
+    return store, writer
+
+
+def managed_upload_plan(placement, bindings):
+    _, writer = managed_writer(placement, bindings)
+    try:
+        return writer._plan
+    finally:
+        writer.abort()
 
 
 def tensor(axes, shape=(3, 5)):
@@ -83,7 +119,9 @@ def test_hsdp_public_planner_and_store(order):
     target = full_target((4, 5))
     plan = plan_placement_transfer(source, target)
     assert plan.total_bytes == 80
-    upload = plan_weight_upload(source, runtime_bindings(source, instance_prefix="src"))
+    upload = managed_upload_plan(
+        source, runtime_bindings(source, instance_prefix="src")
+    )
     assert sum(op.target.nbytes for op in upload.operations) == 80
     assert {op.source_placement.rank.dp for op in upload.operations} == (
         {0, 2} if order == "shard_major" else {0, 1}
@@ -110,7 +148,7 @@ def test_flat_cross_row_public_planner_and_store():
     ]
     target = full_target()
     assert plan_placement_transfer(source, target).total_bytes == 60
-    upload = plan_weight_upload(
+    upload = managed_upload_plan(
         source, runtime_bindings(source, instance_prefix="flat")
     )
     assert upload.manifest.tensors == (t,)
@@ -162,7 +200,7 @@ def test_hsdp_store_rejects_generation_mixture():
         for b in bindings
     )
     with pytest.raises(ValueError, match="generation"):
-        plan_weight_upload(source, mixed)
+        managed_upload_plan(source, mixed)
 
 
 def expected_bytes(fragment, shape):
@@ -309,14 +347,21 @@ def test_cpu_direct_and_committed_store_roundtrip(order, target_kind):
         for src, dst, size in op.iter_segments(max_segments=1000):
             ctypes.memmove(op.target.address + dst, op.source.address + src, size)
     assert_cpu_bytes(target, target_owners)
-    _, store = make_weight_store()
-    upload = store.plan_upload(source.placement, source.bindings)
-    receipts = upload_all(store, upload, source)
-    store.commit_upload(upload, receipts)
-    stored = store.load_manifest(upload.manifest.manifest_key)
+    store, writer = managed_writer(source.placement, source.bindings)
+    for operation in writer._plan.operations:
+        writer.weight_put_tensor(
+            operation.source_placement.tensor_id,
+            operation.source_placement.placement_fragment_id,
+        )
+    stored = writer.commit()
     assert stored.tensors == source.placement.tensors
     target, target_owners = cpu_inputs(target_manifest)
-    load_all(store, store.plan_load(stored, target.placement, target.bindings), target)
+    store.weight_get(
+        writer.identity,
+        target.placement,
+        target.bindings,
+        target_allocation_guards=allocation_guards_for_bindings(target.bindings),
+    )
     assert_cpu_bytes(target, target_owners)
     assert source_owners
 
@@ -426,9 +471,9 @@ def test_hsdp_store_generation_units(generations, expected):
     )
     if expected is None:
         with pytest.raises(ValueError, match="generation"):
-            plan_weight_upload(source, bindings)
+            managed_upload_plan(source, bindings)
     else:
-        upload = plan_weight_upload(source, bindings)
+        upload = managed_upload_plan(source, bindings)
         assert {op.source_placement.rank.dp for op in upload.operations} == expected
 
 
