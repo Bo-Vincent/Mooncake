@@ -62,6 +62,24 @@ from .planner import (
 )
 from .storage_manifest import StoredFragmentSnapshot, StoredWeightManifest
 from ._store import UploadOperation, WeightUploadPlan, plan_weight_upload
+from .management import (
+    WeightAvailabilityState,
+    WeightManagementError,
+    WeightManagementErrorCode,
+    WeightManagementTransportError,
+    WeightManifestReference,
+    WeightMigrationMode,
+    WeightOperationKind,
+    WeightResidencyOperation,
+    WeightResidencyState,
+    WeightRevisionIdentity,
+    WeightRevisionLease,
+    WeightRevisionMetadata,
+    WeightRevisionPage,
+    WeightRevisionView,
+    WeightStoragePolicy,
+    WeightUpsertMode,
+)
 from .store import (
     StoreRegistrationLease,
     UploadReceipt,
