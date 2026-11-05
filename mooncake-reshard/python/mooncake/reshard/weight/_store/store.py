@@ -333,6 +333,37 @@ class WeightStore:
             policy=policy,
         )
 
+    def weight_upsert(
+        self,
+        snapshot: WeightSnapshotDescriptor,
+        adapter: WeightSnapshotAdapter,
+        *,
+        replacing: WeightRevisionIdentity,
+        expected_metadata_generation: int,
+        mode: WeightUpsertMode = WeightUpsertMode.PUT_FIRST,
+        tenant_id: str = "default",
+        policy: Optional[WeightStoragePolicy] = None,
+        request_id: Optional[str] = None,
+    ) -> WeightStoreWriter:
+        """Replace one immutable revision with a higher generation."""
+
+        context = prepare_weight_upsert_context(
+            snapshot,
+            replacing=replacing,
+            expected_metadata_generation=expected_metadata_generation,
+            mode=mode,
+            tenant_id=tenant_id,
+            request_id=request_id,
+        )
+        return WeightStoreWriter._for_revision(
+            self,
+            snapshot,
+            adapter,
+            tenant_id=tenant_id,
+            policy=policy,
+            upsert=context,
+        )
+
     def _begin_weight_upsert(
         self,
         source_placement: WeightPlacementManifest,

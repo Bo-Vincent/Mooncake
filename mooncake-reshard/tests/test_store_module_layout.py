@@ -191,6 +191,20 @@ def test_store_contract_uses_explicit_placement_and_binding() -> None:
     )
 
 
+def test_weight_upsert_public_signature_is_generation_aware() -> None:
+    assert tuple(signature(WeightStore.weight_upsert).parameters) == (
+        "self",
+        "snapshot",
+        "adapter",
+        "replacing",
+        "expected_metadata_generation",
+        "mode",
+        "tenant_id",
+        "policy",
+        "request_id",
+    )
+
+
 def test_store_rejects_binding_for_different_placement_digest() -> None:
     placement, binding = manifest_pair()
 
