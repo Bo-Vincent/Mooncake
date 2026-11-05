@@ -397,6 +397,43 @@ canonical fragment IDs, and provides allocation guards for Store I/O. After
 every required fragment succeeds, `commit()` publishes the single
 `StoredWeightManifest`.
 
+### Managed revisions
+
+With the C++ Store backend, use `WeightStore.weight_put()` to register a
+revision with the Master. The same framework adapter supplies the source
+placement and bindings.
+
+```python
+from mooncake.reshard.weight import (
+    WeightMigrationMode,
+    WeightResidencyState,
+    WeightStoragePolicy,
+    WeightStore,
+)
+
+weights = WeightStore(store)
+policy = WeightStoragePolicy(
+    preferred_residency=WeightResidencyState.HOT,
+    migration_mode=WeightMigrationMode.MANUAL,
+)
+with weights.weight_put(descriptor, adapter, policy=policy) as writer:
+    for tensor_id, tensor in tensors.items():
+        writer.weight_put_tensor(tensor_id, tensor)
+    identity = writer.identity
+    manifest = writer.commit()
+
+weights.weight_get(identity, target_placement, target_bindings)
+```
+
+`weight_get` verifies the manifest and holds a revision lease during the
+read. Use `weight_update_policy` to change a policy or `weight_upsert` to
+replace a revision with a higher generation. Manifest-only snapshots remain
+available through the existing snapshot API on both Store backends.
+
+See the [managed revision API](../docs/source/api-reference/python/mooncake-store.md#managed-model-weight-revisions)
+for replacement modes and the [weight management design](../docs/source/design/mooncake-reshard/weight-management.md)
+for recovery and deployment requirements.
+
 ### Public API Migration
 
 This release removes the public `*_with_parallelism` API family and its helper

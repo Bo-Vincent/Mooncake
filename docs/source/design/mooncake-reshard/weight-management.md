@@ -9,14 +9,9 @@ in advance.
 This design adds revision-level discovery and lifecycle control without adding
 independent tensor-level management metadata.
 
-## Delivery Status
-
-This stage provides Master RPC and C++ client access to revision management,
-managed-group removal protection, lease-fenced deletion, and basic residency
-operation reconciliation with HA recovery. Configurable residency policies,
-automatic migration, and the managed Python `WeightStore` facade remain
-follow-up work. The upload flow below describes the caller's responsibilities;
-the Python facade is not required to use the C++ interfaces.
+The C++ client and the Python [managed revision API](../../api-reference/python/mooncake-store.md#managed-model-weight-revisions)
+use the same Master RPCs. The Python writer also handles placement planning,
+manifest publication and payload transfers.
 
 ## Authority Model
 
@@ -24,7 +19,7 @@ Three records have distinct authority:
 
 | Authority | Location | Owns | Does not own |
 | --- | --- | --- | --- |
-| Weight Metadata Store | Store Master memory, HA OpLog, and standby-generated batch OpLog snapshot | exact revision discovery, availability, residency summary, operation progress, revision leases, manifest reference | tensor geometry, payload contents, physical replica addresses |
+| Weight Metadata Store | Store Master memory, HA OpLog, and standby-generated batch OpLog snapshot | exact revision discovery, availability, residency summary, operation progress, revision leases, manifest reference, lineage claims and generation watermarks | tensor geometry, payload contents, physical replica addresses, serving active head |
 | `StoredWeightManifest` | immutable Store `METADATA` object | tensor descriptors and tensor-fragment-to-object-range mapping | lifecycle state, leases, live runtime addresses |
 | Store object metadata | existing per-key Master metadata | replica placement and status in memory, local disk, DFS, or NoF | revision discovery, tensor meaning, serving activation |
 
@@ -75,6 +70,19 @@ Physical work may be partial while an operation is running. The metadata store k
 the operation non-terminal until reconciliation observes the required state
 for every member, or an explicit delete cancels the operation.
 
+Replacement state is keyed by the lineage
+`(tenant_id, namespace, resource_id, revision)`. Its claim and committed
+generation watermark provide ordering, CAS fencing, and recovery. They do not
+identify which generation a serving system has activated.
+
+## Master Components
+
+After tenant binding, Master RPC handlers forward requests to
+`WeightStoreManager`. It owns revision metadata and lineage and group locks.
+`MasterService` schedules reconciliation. `MasterStoreBackend` provides access
+to object metadata, replica operations and the durable OpLog. Upserts acquire
+the lineage lock before the group lock.
+
 ## Revision Identity and Manifest Location
 
 A revision is addressed by:
@@ -87,6 +95,10 @@ When multi-tenancy is disabled, the Master accepts only the `default` tenant
 for weight imports. It rejects another tenant rather than silently changing
 the revision identity while writing its OpLog entry. With multi-tenancy
 enabled, the identity retains its tenant throughout publication and replay.
+
+The first four fields form the lineage. Generations within a lineage increase
+strictly. A replacement target must be newer than both its base generation and
+the lineage's committed watermark.
 
 Its manifest object key is canonical:
 
@@ -107,7 +119,12 @@ segments. The manifest is hard-pinned during import and stored as
 After publication, the manifest key, manifest SHA-256, payload group ID,
 payload-key SHA-256, payload count, and logical byte count are immutable.
 The Master validates object type, exact group membership, count, logical
-bytes, and the digest of sorted payload keys. It deliberately does not parse
+bytes, the digest of sorted payload keys, and the digest of the actual
+payload-to-affinity mapping. The mapping digest is SHA-256 over the prefix
+`weight-affinity-mapping-v1\n`, followed by records sorted by UTF-8 key bytes.
+Each record encodes key, decimal object size, and affinity ID as
+`<UTF-8-byte-length>:<value>\n`. Duplicate keys and empty mapping fields are
+rejected. It deliberately does not parse
 the tensor manifest body. A consumer must verify the stored manifest's identity
 and SHA-256 before planning tensor ranges.
 
@@ -119,9 +136,9 @@ Availability, physical residency, and an in-progress operation are separate:
 | --- | --- | --- |
 | Availability | `IMPORTING`, `READY`, `DEGRADED`, `DELETING`, `DELETED` | whether the complete revision is safe to discover and load |
 | Residency | `UNKNOWN`, `HOT`, `COLD`, `MIXED`, `ABSENT` | observed placement across required group members |
-| Operation | `NONE`, `EVICTING`, `REHYDRATING`, `REPAIRING` | durable non-terminal group work |
+| Operation | `NONE`, `MIGRATING`, `REPAIRING` | durable non-terminal group work |
 
-The current operation entry point starts `EVICTING` or `REHYDRATING`.
+The current operation entry point starts `MIGRATING` toward HOT, COLD, or MIXED.
 `REPAIRING` is reserved for a follow-up recovery workflow.
 
 `READY` means the manifest and every required payload object have a readable
@@ -129,16 +146,39 @@ replica. DRAM eviction changes residency but does not by itself make a revision
 unavailable. Missing required members produce `DEGRADED`; complete physical
 removal produces the retained `DELETED`/`ABSENT` tombstone.
 
-For an incomplete revision, residency describes the readable members still present;
-`DEGRADED` reports the missing required members. Missing members alone do not
-mean the remaining objects span multiple storage tiers.
+`HOT` requires every required payload to have a readable memory replica.
+An incomplete revision with partial memory coverage reports `DEGRADED/MIXED`;
+its hot ratio still uses the full declared logical size as the denominator.
+
+Each background pass shares member and byte budgets across revisions and upsert
+cleanup. Manifest promotion is a separate control item. The byte limit permits
+one oversized first member to make progress. Lineage and revision sweeps
+alternate priority; a separate lineage cursor prevents blocked retirement from
+monopolizing later lineages. Cursors remain local scheduling hints.
 
 Commit, abort, lease acquisition, operation start, and deletion check the
 caller's `expected_metadata_generation`. Lease renewal and release use the
 lease identity; reconciliation prepares mutations against the generation it
-observes. A stale generation fails with `STALE_GENERATION`. A retry of an
-uncertain import commit with the
-same generation and immutable manifest reference is idempotent.
+observes. A stale generation fails with `STALE_GENERATION`. An import commit can
+be retried with the same generation and immutable manifest reference.
+
+A lineage has at most one non-terminal replacement claim. The claim records a
+`request_id`, base and target identities, mode, and phase. Retrying the same ID
+with identical arguments resumes that claim; another request cannot create a
+concurrent successor.
+
+A revision's `WeightStoragePolicy` specifies the preferred residency, the hot
+byte fraction for MIXED placement and the migration mode. A policy supplied
+to `weight_put` or `weight_upsert` takes precedence over the `WeightStore`
+instance default. If both are omitted, the Master supplies the policy.
+
+- `MANUAL` requires explicit migration requests after import. Constructing
+  `WeightStoragePolicy()` in Python selects MIXED, a 0.5 hot ratio and MANUAL.
+- `PINNED` fixes placement at the preferred target.
+- `AUTO` requires a Master with automatic migration support. Masters without
+  that capability default to MIXED, a 0.5 hot ratio and MANUAL and reject
+  explicit AUTO requests. Masters with the scheduler can use a configured
+  default and migrate eligible revisions on memory pressure or access.
 
 ## Import and Publication
 
@@ -151,6 +191,23 @@ The managed upload sequence is:
 4. `CommitWeightImport` validates exact group membership and the manifest
    reference, then durably publishes `READY`.
 5. `GetWeightRevision` or bounded `ListWeightRevisions` can discover it.
+
+COLD and MIXED imports declare the physical payload layout before writing.
+The Master places all payloads with the same affinity ID together. A MIXED
+plan keeps each affinity intact, so the observed hot-byte fraction can differ
+from the requested one. The declared layout is retained until commit so the
+Master can reconstruct the plan after failover.
+
+HOT payloads use ordinary memory segments. COLD payloads stream to the SSD
+owner without first occupying a HOT segment. The SSD owner must enable local
+offload. The manifest stays in memory for every placement. At commit the
+Master validates the physical mapping digest, discards the temporary layout,
+and publishes the observed placement as READY/HOT, READY/COLD or READY/MIXED.
+
+Updating a policy to PINNED atomically records initial convergence when the
+new placement is not already satisfied. A MIXED update always confirms the
+affinity plan rather than comparing the observed ratio with the requested
+ratio exactly. A single-affinity revision cannot select MIXED.
 
 `READY` is never inferred from key prefixes. An abandoned import is handled by
 the explicit abort/reconciliation policy. `weight_import_idle_timeout_ms`
@@ -180,27 +237,65 @@ remove the last readable replica. Revision leases do not replace framework
 allocation guards, runtime binding generations, or Store's per-object read
 leases; those protect different ownership boundaries.
 
-## Residency, Rehydration, and Deletion
+## Generation Replacement
+
+`WeightStore.weight_upsert(snapshot, adapter, *, replacing,
+expected_metadata_generation, mode=WeightUpsertMode.PUT_FIRST,
+tenant_id="default", policy=None, request_id=None)` creates a writer for a
+higher generation in the same lineage as `replacing`. When `request_id` is
+omitted, `WeightStore` deterministically hashes the canonical base identity,
+target identity, mode, and `expected_metadata_generation`. The same call after
+a lost begin response therefore derives the same ID. An explicit `request_id`
+is used unchanged. This operation replaces one immutable generation with
+another. A caller retrying an interrupted writer must supply the same
+placement and immutable tensor contents and resubmit the selected fragments.
+The writer derives the payload and transaction keys from the request and
+placement. It does not compare tensor bytes on retry.
+
+`PUT_FIRST` is the default. Store imports the target and publishes it `READY`
+before durably fencing and retiring the base. New base leases and renewals are
+then rejected, existing leases drain, and reconciliation deletes the base. A
+failed target upload leaves the base intact. Peak storage approaches
+two complete revisions.
+
+`DELETE_FIRST` requires the base to have no active lease or lifecycle
+operation. Store fences and deletes the base before allowing target payload
+import. This reduces peak storage, but creates an unavailable interval until
+the target reaches `READY`; a target failure cannot be rolled back to the
+deleted base. HA recovery resumes either mode from the persisted claim phase
+and observed revision/group state. If the DELETE_FIRST target import was
+aborted after the base was deleted, retry the original request to restart
+the target import.
+
+## Residency, Migration, and Deletion
 
 `StartWeightResidencyOperation` durably records the operation ID, target,
 fenced metadata generation, and progress. Reconciliation then uses existing
 per-object primitives:
 
-- `EVICTING` removes memory replicas only after a readable cold replica exists
-  for each affected member;
-- `REHYDRATING` queues promotion for every group member and waits until all
-  required members have readable memory replicas;
+- `MIGRATING` to `COLD` or `MIXED` removes memory replicas only after a readable
+  cold replica exists for each affected member;
+- `MIGRATING` to `HOT` queues promotion for every group member and waits until
+  all required members have readable memory replicas;
 - busy or incomplete members keep the operation in progress;
-- deletion blocks new leases, waits for live leases, removes payload objects,
-  removes the manifest last, verifies absence, and retains a tombstone.
+- loss of required members marks the revision `DEGRADED` while preserving its
+  active operation; progress counters retain their high-water marks, while
+  completion still requires all members to satisfy the target residency;
+- an explicit delete returns `BUSY` while a live revision lease exists.
+  Once accepted, deletion blocks new leases, removes the payloads, removes
+  the manifest last, verifies absence and retains a tombstone.
 
-An explicit COLD request requires a readable cold copy of every member at
-admission; otherwise it returns `NOT_READY`. An explicit delete may cancel a
-pending residency operation, including one stalled by missing replicas or
-promotion capacity. After the ordinary generation and lease checks, cancellation
-and `DELETING` publish together in one durable record, before physical removal.
-Operation queries retain the original target and progress with message
-`cancelled`; they never report cancellation as successful convergence.
+Explicit migration currently uses the source segment owner's configured SSD.
+Selecting a different SSD owner for an existing HOT replica is not part of
+this stage. Direct COLD imports can select another disk owner and transfer
+through the network path described above.
+
+Migration can queue payload offloads before evicting memory replicas. If
+offload capacity is unavailable, the operation remains pending. An explicit
+delete can cancel a pending migration. Once generation and lease checks pass,
+the Master publishes cancellation and `DELETING` together before removing
+objects. Querying the cancelled operation returns its original target and
+progress with the message `cancelled`.
 
 Generic `BatchEvict`, quota eviction, explicit remove, and cleanup paths skip
 managed groups. Only the weight lifecycle path may change their aggregate
@@ -208,29 +303,21 @@ residency or availability.
 
 Reconciliation runs on a dedicated Master worker, not the general task-cleanup
 thread, and is not exposed as a client RPC. A background pass shares a bounded
-number of member actions across revisions. This bounds physical action attempts,
+number of payload migration or member deletion actions across revisions. A
+per-member cursor lets a large affinity span multiple passes. Its memory
+replicas are released only after every cold replica in that affinity is ready.
+This bounds physical action attempts,
 not the time required for a durable write or the cost of observing group metadata.
 Clients use operation and revision queries to observe convergence. The operation
 `cursor` reports progress; it is not a client-controlled resume token.
 
 ## Recovery and HA Rollout
 
-Weight metadata, leases, and operation records use durable-before-visible
-OpLog publication. Standby replay stores them in a separate weight-metadata
-namespace rather than encoding them as fake object metadata. Batch OpLog
-snapshots capture that namespace with object and segment metadata at the same
-durable replay cursor. Derived group indexes are rebuilt from restored
-metadata records.
-
-OpLog replay accepts both the legacy `WeightRevisionMetadata` payload and the
-metadata-plus-operation envelope, distinguished by their serialized type hashes.
-Legacy records can only describe metadata without an active operation. A valid
-envelope with invalid metadata or operation fields is rejected rather than
-retried as a legacy payload. Deploy new readers before enabling writers that
-publish operation envelopes; compatibility decoding does not make an old reader
-understand a new writer's format.
-The `cancelled` terminal message also requires upgraded readers before writers
-enable cancellation, even though the serialized envelope shape is unchanged.
+The Master publishes weight metadata, leases, operation records, lineage
+claims and generation watermarks after their OpLog entries become durable.
+Standby replay stores them in a separate namespace. The weight-state artifact
+uses schema 5. Recovery rejects earlier weight-state schemas and legacy
+metadata-only upsert payloads. Upgrade readers before enabling writers.
 
 Batch-OpLog snapshots containing weight state use a version-2 manifest with a
 checksummed weight-state artifact captured at the same replay cursor as object
@@ -249,36 +336,44 @@ prove that an in-flight write is absent from the durable log; recovery may
 still replay it, so callers must query the revision before retrying an
 uncertain operation.
 
-Clusters using HA plus the etcd batch OpLog fail closed for weight-management
-mutations unless the operator sets
-`weight_management_oplog_capability_confirmed=true`. Set it only after every
-configured standby runs a version that understands all weight metadata and
-lease OpLog entries, including the `cancelled` operation terminal. This is an
-explicit rolling-upgrade capability assertion,
-not automatic standby discovery. Reads and ordinary KV operations are not
-gated by it.
+After restoration, reconciliation resumes target import, base-lease drain, or
+base deletion from the stored replacement phase. Replay cannot lower the
+committed watermark or create another successor for the lineage.
 
-The capability flag admits new mutations; it is not a rollback switch.
-Disabling it does not remove existing weight state loaded through batch
-snapshot restore or standby promotion. Such a cluster still requires readers
-that support its weight OpLog and batch snapshot formats.
+Clusters using HA with the etcd batch OpLog have two rollout gates:
+
+1. Enable `weight_management_oplog_capability_confirmed` after all standbys
+   support weight metadata and lease entries (OpTypes 8–11).
+2. Enable `weight_lineage_oplog_capability_confirmed` after all standbys
+   support `WEIGHT_LINEAGE_UPSERT` (OpType 13). Upserts require both flags.
+
+Disabling a flag blocks new mutations but leaves existing state intact.
+Standbys must still understand the persisted OpLog and snapshot formats.
 
 ## Serving-System Boundary
 
 Store owns durable revision discovery, readable-residency state, leases, and
-safe reclamation. SGLang or another runtime owns live GPU addresses, runtime
+safe reclamation. Its lineage watermark is not a serving-active pointer.
+SGLang or another runtime owns live GPU addresses, runtime
 bindings, allocation guards, and worker-local snapshot generations. Slime,
 Kubernetes, Ray, or another serving control plane owns multi-worker activation,
 traffic switching, and rollback. Store does not choose a globally active
 serving revision.
 
-## Integration Boundary
+## Public API Boundary
 
-This layer exposes the native lifecycle primitives through the Master RPC and
-C++ client surfaces. A follow-up change adds the managed `WeightStore` Python
-facade that composes these primitives with manifest upload and load. A
-framework adapter remains responsible for constructing and validating the
-immutable tensor manifest, holding runtime allocation guards, and activating a
-revision in the serving system. Manifest-only objects written without a Weight
-metadata record are outside this lifecycle and are not discovered
-automatically.
+Use `weight_put` and `weight_upsert` for managed revisions. Retain the
+writer's `WeightRevisionIdentity` for `weight_get`, `weight_get_metadata`,
+`weight_update_policy`, `weight_migrate` and `weight_remove`. Use
+`weight_list` for discovery.
+
+The existing `begin_weight_snapshot` writer and `load_manifest`, `plan_load`
+and `load` methods still support manifest-only snapshots. These snapshots
+have no managed revision metadata. Publish them with `weight_put` to use
+revision discovery, leases or migration.
+
+Sparse-update RFCs [#3747](https://github.com/kvcache-ai/Mooncake/issues/3747)
+and [#3953](https://github.com/kvcache-ai/Mooncake/issues/3953) can feed this
+lifecycle through an adapter that materializes a new complete generation. A
+delta-backed revision that directly depends on base payloads needs a separate
+design for dependency leases, base retention, chain depth, and compaction.

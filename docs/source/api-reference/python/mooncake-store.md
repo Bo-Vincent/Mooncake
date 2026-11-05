@@ -108,6 +108,114 @@ print(store.get("hello_key").decode())
 store.close()
 ```
 
+## Managed Model-Weight Revisions
+
+Use the C++ backend (`MOONCAKE_STORE_BACKEND=cpp`) for managed revisions.
+The examples assume a connected Store client, a framework adapter and the
+source and target bindings. For manifest-only snapshots on either backend,
+see [Model Weight Snapshot API](#model-weight-snapshot-api).
+
+```python
+from mooncake.reshard.weight import (
+    WeightMigrationMode,
+    WeightResidencyState,
+    WeightSnapshotDescriptor,
+    WeightStoragePolicy,
+    WeightStore,
+    WeightUpsertMode,
+)
+
+weight_store = WeightStore(
+    store,
+    default_policy=WeightStoragePolicy(
+        preferred_residency=WeightResidencyState.HOT,
+        migration_mode=WeightMigrationMode.MANUAL,
+    ),
+)
+
+snapshot = WeightSnapshotDescriptor(
+    resource_id=source_placement.resource_id,
+    revision=source_placement.revision,
+    weight_generation=source_placement.weight_generation,
+    namespace="production",
+)
+writer = weight_store.weight_put(
+    snapshot,
+    adapter,
+    tenant_id="default",
+)
+for tensor_id, tensor in tensors.items():
+    writer.weight_put_tensor(tensor_id, tensor)
+identity = writer.identity
+manifest = writer.commit()
+
+weight_store.weight_get(identity, target_placement, target_bindings)
+view = weight_store.weight_get_metadata(identity)
+
+next_policy = WeightStoragePolicy(
+    preferred_residency=WeightResidencyState.COLD,
+    migration_mode=WeightMigrationMode.MANUAL,
+)
+updated = weight_store.weight_update_policy(
+    identity,
+    policy=next_policy,
+    expected_metadata_generation=view.metadata.metadata_generation,
+)
+
+successor = weight_store.weight_upsert(
+    next_snapshot,
+    adapter,
+    replacing=identity,
+    expected_metadata_generation=updated.metadata_generation,
+    mode=WeightUpsertMode.PUT_FIRST,
+    request_id="rollout-2026-09-11-001",
+    policy=next_policy,
+)
+for tensor_id, tensor in next_tensors.items():
+    successor.weight_put_tensor(tensor_id, tensor)
+next_identity = successor.identity
+successor.commit()
+```
+
+`weight_get` acquires and renews a revision lease, validates the manifest
+identity and SHA-256 against the metadata record, executes the
+Store-to-runtime loads, and releases the lease after terminal completion. Use
+`weight_list(namespace=..., resource_id=...)` for bounded discovery.
+
+Use `weight_update_policy` to change placement preferences without replacing
+the revision. To request a migration, call `weight_migrate` and track the
+returned operation ID with `weight_get_operation`. Use `weight_remove` to
+delete a revision after readers release their leases. These mutations check
+`expected_metadata_generation` against the current metadata record.
+
+An explicit `WeightStoragePolicy` defaults to `MANUAL`. If neither the call
+nor the `WeightStore` instance supplies a policy, the Master chooses its
+default. Use `AUTO` only with a Master that supports automatic migration.
+A `MIXED` placement requires at least two affinity groups. Both `MIXED` and
+`COLD` require an SSD owner.
+
+`weight_upsert` creates a writer for a higher generation in the same
+`(tenant_id, namespace, resource_id, revision)` lineage. The caller chooses
+when to activate the new generation for serving.
+
+`PUT_FIRST` keeps the base readable until the target is `READY`, then fences
+new base leases and renewals, drains existing leases, and deletes the base. A
+target failure leaves the base intact, while peak storage approaches two
+complete revisions. `DELETE_FIRST` first requires no active base lease or
+lifecycle operation, deletes the base, and only then permits target import. It
+reduces peak storage, but the revision is unavailable until the new generation
+is ready. A failed import cannot restore the deleted base.
+
+If a begin response is lost, retry with the same arguments. An omitted
+`request_id` is derived from the base and target identities, mode and
+expected metadata generation. For recovery, HA rollout and storage
+requirements, see [Weight Management Architecture](../../design/mooncake-reshard/weight-management.md).
+
+The native weight-management methods on `MooncakeDistributedStore` return
+a tuple of `(value, management_error, transport_error)`. The managed facade
+raises `WeightManagementError` or `WeightManagementTransportError` for the
+corresponding failure.
+
 ## Basic API Usage
 
 ### Simple Get/Put Operations
@@ -872,8 +980,10 @@ Persisted object metadata appends affinity after the existing session and
 checksum extensions. Old records default to empty affinity, and old readers
 can ignore the new field.
 Upgrade clients and Masters together to retain affinity throughout recovery.
-This field only records metadata: it does not enable migration, change placement
-or eviction policy, or alter the weight metadata snapshot schema.
+Setting this field alone records metadata; it does not enable migration or
+change placement or eviction policy. Managed weight APIs can consume affinity
+IDs as residency units under their separately configured policies. The object
+metadata extension does not change the weight metadata snapshot schema.
 
 #### group_ids
 **Type:** `List[str] | None`
@@ -914,6 +1024,7 @@ and the manifest-backed weight snapshot API have different storage contracts.
 | --- | --- | --- |
 | Store and retrieve a complete tensor | `put_tensor()` / `get_tensor()` | One ordinary Store tensor object. |
 | Split a full tensor and read a TP shard | `put_tensor_with_tp()` / `get_tensor_with_tp()` | Legacy single-axis TP tensor objects; batch and registered-buffer variants are also available. |
+| Manage immutable weight revisions on the C++ backend | `WeightStore.weight_put()` / `WeightStore.weight_get()` | Revision metadata, placement policy and read leases. |
 | Save weights and restore into a different TP/DP/EP/PP placement | `begin_weight_snapshot()` and `WeightStore.load_manifest()` / `plan_load()` / `load()` | Immutable manifest-managed fragments, with framework-supplied placement and runtime bindings. |
 | Use `put/get_tensor_with_cp`, `*_with_dp`, `*_with_ep`, or `*_with_pp` | No such public convenience methods | DP/EP/PP weight placement is expressed through the manifest API; CP is not a supported axis. |
 | Supply an arbitrary parallel strategy through `*_with_config` | No such public tensor API | `ReplicateConfig` controls Store replication and placement policy, not tensor parallel topology. |
