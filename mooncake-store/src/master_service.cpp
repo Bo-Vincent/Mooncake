@@ -742,7 +742,8 @@ struct MasterService::KvcsDfsEviction {
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : weight_manager_(weight_backend_,
+    : weight_manager_(weight_backend_, config.default_weight_storage_policy,
+                      config.weight_migration_cooldown_ms,
                       config.weight_migration_max_members_per_round,
                       config.weight_migration_max_bytes_per_round),
       graceful_unmount_scheduler_(
@@ -799,6 +800,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
+      weight_lineage_mutations_enabled_(
+          !enable_oplog_ || config.weight_lineage_oplog_capability_confirmed),
       oplog_batch_max_entries_(config.oplog_batch_max_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),

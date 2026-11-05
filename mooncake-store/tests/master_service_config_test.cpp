@@ -267,23 +267,30 @@ TEST(MasterServiceConfigTest, OplogEnablementPropagatesToServingConfig) {
     EXPECT_TRUE(service_config.enable_oplog);
 }
 
-TEST(MasterServiceConfigTest, WeightCapabilityConfirmationPropagates) {
+TEST(MasterServiceConfigTest, WeightOpLogCapabilitiesPropagateIndependently) {
     MasterConfig master_config{};
     EXPECT_FALSE(master_config.weight_management_oplog_capability_confirmed);
-    EXPECT_FALSE(
-        MasterServiceConfig{}.weight_management_oplog_capability_confirmed);
+    EXPECT_FALSE(master_config.weight_lineage_oplog_capability_confirmed);
+
     master_config.weight_management_oplog_capability_confirmed = true;
+    master_config.weight_lineage_oplog_capability_confirmed = true;
     MasterServiceSupervisorConfig supervisor_config(master_config);
     WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
     MasterServiceConfig service_config(wrapped_config);
+
     EXPECT_TRUE(supervisor_config.weight_management_oplog_capability_confirmed);
+    EXPECT_TRUE(supervisor_config.weight_lineage_oplog_capability_confirmed);
     EXPECT_TRUE(wrapped_config.weight_management_oplog_capability_confirmed);
+    EXPECT_TRUE(wrapped_config.weight_lineage_oplog_capability_confirmed);
     EXPECT_TRUE(service_config.weight_management_oplog_capability_confirmed);
-    const auto built =
-        MasterServiceConfig::builder()
-            .set_weight_management_oplog_capability_confirmed(true)
-            .build();
+    EXPECT_TRUE(service_config.weight_lineage_oplog_capability_confirmed);
+
+    auto built = MasterServiceConfig::builder()
+                     .set_weight_management_oplog_capability_confirmed(true)
+                     .set_weight_lineage_oplog_capability_confirmed(true)
+                     .build();
     EXPECT_TRUE(built.weight_management_oplog_capability_confirmed);
+    EXPECT_TRUE(built.weight_lineage_oplog_capability_confirmed);
 }
 
 TEST(MasterServiceConfigTest, EvictionWorkerThreadsPropagates) {
@@ -354,6 +361,46 @@ TEST(MasterServiceConfigTest,
     EXPECT_EQ(from_master.http_port, UINT16_MAX);
     EXPECT_FALSE(from_supervisor.enable_metric_reporting);
     EXPECT_EQ(from_supervisor.http_port, UINT16_MAX);
+}
+
+TEST(MasterServiceConfigTest, DefaultWeightPolicyPropagatesToServingConfig) {
+    MasterConfig master_config{};
+    master_config.default_weight_storage_policy = WeightStoragePolicy{
+        .preferred_residency = WeightResidencyState::COLD,
+        .mixed_hot_ratio = 0.25,
+        .migration_mode = WeightMigrationMode::MANUAL,
+    };
+    master_config.weight_migration_cooldown_ms = 1234;
+    master_config.weight_migration_max_members_per_round = 12;
+    master_config.weight_migration_max_bytes_per_round = 34'567;
+    MasterServiceSupervisorConfig supervisor_config(master_config);
+    WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
+    MasterServiceConfig service_config(wrapped_config);
+
+    EXPECT_EQ(master_config.default_weight_storage_policy,
+              supervisor_config.default_weight_storage_policy);
+    EXPECT_EQ(master_config.default_weight_storage_policy,
+              wrapped_config.default_weight_storage_policy);
+    EXPECT_EQ(master_config.default_weight_storage_policy,
+              service_config.default_weight_storage_policy);
+    EXPECT_EQ(1234u, supervisor_config.weight_migration_cooldown_ms);
+    EXPECT_EQ(1234u, wrapped_config.weight_migration_cooldown_ms);
+    EXPECT_EQ(1234u, service_config.weight_migration_cooldown_ms);
+    EXPECT_EQ(12u, supervisor_config.weight_migration_max_members_per_round);
+    EXPECT_EQ(12u, wrapped_config.weight_migration_max_members_per_round);
+    EXPECT_EQ(12u, service_config.weight_migration_max_members_per_round);
+    EXPECT_EQ(34'567u, supervisor_config.weight_migration_max_bytes_per_round);
+    EXPECT_EQ(34'567u, wrapped_config.weight_migration_max_bytes_per_round);
+    EXPECT_EQ(34'567u, service_config.weight_migration_max_bytes_per_round);
+
+    auto built = MasterServiceConfig::builder()
+                     .set_weight_migration_cooldown_ms(5678)
+                     .set_weight_migration_max_members_per_round(23)
+                     .set_weight_migration_max_bytes_per_round(45'678)
+                     .build();
+    EXPECT_EQ(5678u, built.weight_migration_cooldown_ms);
+    EXPECT_EQ(23u, built.weight_migration_max_members_per_round);
+    EXPECT_EQ(45'678u, built.weight_migration_max_bytes_per_round);
 }
 
 }  // namespace mooncake::test
