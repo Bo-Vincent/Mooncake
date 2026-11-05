@@ -204,7 +204,7 @@ YLT_REFL(WeightManifestReference, manifest_key, manifest_sha256,
 struct WeightStoragePolicy {
     WeightResidencyState preferred_residency{WeightResidencyState::MIXED};
     double mixed_hot_ratio{0.5};
-    WeightMigrationMode migration_mode{WeightMigrationMode::MANUAL};
+    WeightMigrationMode migration_mode{WeightMigrationMode::AUTO};
 
     friend bool operator==(const WeightStoragePolicy&,
                            const WeightStoragePolicy&) = default;

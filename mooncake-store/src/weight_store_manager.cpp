@@ -564,7 +564,34 @@ WeightStoreManager::AcquireWeightRevisionLease(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
-    auto mutation = weight_metadata_.PrepareAcquireLease(request, now_ms);
+    auto normalized = request;
+    auto current = weight_metadata_.Get(request.identity, now_ms);
+    if (!weight_metadata_.IsWeightRevisionMutationFenced(request.identity) &&
+        current &&
+        current->metadata.metadata_generation ==
+            request.expected_metadata_generation) {
+        auto target = PlanAutomaticWeightMigration(
+            current->metadata, current->active_lease_count,
+            WeightAutoMigrationSignal::ACCESS, now_ms,
+            weight_migration_cooldown_ms_);
+        if (target.has_value()) {
+            auto started = StartWeightResidencyOperationLocked(
+                StartWeightResidencyOperationRequest{
+                    .identity = request.identity,
+                    .expected_metadata_generation =
+                        current->metadata.metadata_generation,
+                    .target_residency = target->residency,
+                    .mixed_hot_ratio = target->mixed_hot_ratio,
+                },
+                now_ms);
+            if (!started) {
+                return tl::make_unexpected(started.error());
+            }
+            normalized.expected_metadata_generation =
+                started->fenced_metadata_generation;
+        }
+    }
+    auto mutation = weight_metadata_.PrepareAcquireLease(normalized, now_ms);
     if (!mutation) {
         return tl::make_unexpected(mutation.error());
     }
@@ -1591,10 +1618,24 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
 
     auto reconcile_revisions = [&] {
         if (actions >= limit || remaining_work == 0) return;
+        const auto pressure = backend_.GetMemoryPressure();
+        const double memory_used_ratio = pressure.used_ratio;
+        const bool memory_pressure =
+            memory_used_ratio > pressure.high_watermark ||
+            pressure.eviction_requested;
+        const double memory_low_watermark =
+            std::max(0.0, pressure.high_watermark - pressure.eviction_ratio);
+        const bool capacity_available =
+            !memory_pressure && memory_used_ratio < memory_low_watermark;
+        if (memory_pressure) {
+            std::sort(snapshot.metadata.begin(), snapshot.metadata.end(),
+                      WeightAutoMigrationCandidateLess);
+        }
         const size_t revision_count = snapshot.metadata.size();
-        const size_t start = revision_count == 0
-                                 ? 0
-                                 : weight_reconciliation_offset_ % revision_count;
+        const size_t start =
+            revision_count == 0 ? 0
+            : memory_pressure   ? 0
+                              : weight_reconciliation_offset_ % revision_count;
         size_t examined = 0;
         for (;
              examined < revision_count && actions < limit && remaining_work > 0;
@@ -1651,6 +1692,42 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
                 continue;
             }
 
+            std::optional<WeightAutoMigrationSignal> auto_signal;
+            if (memory_pressure) {
+                auto_signal = WeightAutoMigrationSignal::MEMORY_PRESSURE;
+            } else if (capacity_available) {
+                auto_signal = WeightAutoMigrationSignal::CAPACITY_AVAILABLE;
+            }
+            if (auto_signal.has_value() &&
+                metadata.availability == WeightAvailabilityState::READY) {
+                auto current = weight_metadata_.Get(metadata.identity, now_ms);
+                if (current) {
+                    auto target = PlanAutomaticWeightMigration(
+                        current->metadata, current->active_lease_count,
+                        *auto_signal, now_ms, weight_migration_cooldown_ms_);
+                    if (target.has_value()) {
+                        auto started = StartWeightResidencyOperation(
+                            StartWeightResidencyOperationRequest{
+                                .identity = metadata.identity,
+                                .expected_metadata_generation =
+                                    current->metadata.metadata_generation,
+                                .target_residency = target->residency,
+                                .mixed_hot_ratio = target->mixed_hot_ratio,
+                            });
+                        if (started) {
+                            ++actions;
+                            continue;
+                        }
+                        if (started.error() !=
+                                WeightManagementError::STALE_GENERATION &&
+                            started.error() != WeightManagementError::BUSY) {
+                            MasterMetricManager::instance()
+                                .inc_weight_reconciliation_failures();
+                        }
+                    }
+                }
+            }
+
             if (metadata.availability == WeightAvailabilityState::DELETING &&
                 weight_metadata_.HasActiveUpsertClaim(metadata.identity)) {
                 continue;
@@ -1665,7 +1742,7 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
                     .inc_weight_reconciliation_failures();
             }
         }
-        if (examined != 0) {
+        if (!memory_pressure && examined != 0) {
             weight_reconciliation_offset_ = (start + examined) % revision_count;
         }
     };
