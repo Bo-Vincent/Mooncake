@@ -12,9 +12,11 @@
 #include "config_helper.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
+#include "weight_management.h"
 
 namespace mooncake {
 
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS = 30'000;
 inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND = 64;
 inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND = 1ULL
                                                                          << 30;
@@ -112,6 +114,9 @@ struct MasterConfig {
     uint64_t default_kv_lease_ttl;
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -144,6 +149,7 @@ struct MasterConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -274,6 +280,9 @@ class MasterServiceSupervisorConfig {
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -295,6 +304,7 @@ class MasterServiceSupervisorConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -377,6 +387,8 @@ class MasterServiceSupervisorConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -447,6 +459,8 @@ class MasterServiceSupervisorConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -591,6 +605,9 @@ class WrappedMasterServiceConfig {
     // Optional parameters (with default values)
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -651,6 +668,7 @@ class WrappedMasterServiceConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -697,6 +715,8 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -761,6 +781,8 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -835,6 +857,8 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -900,6 +924,8 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -945,6 +971,9 @@ class MasterServiceConfigBuilder {
     uint64_t default_kv_lease_ttl_ = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl_ = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl_ = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy_{};
+    uint64_t weight_migration_cooldown_ms_ =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round_ =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round_ =
@@ -980,6 +1009,7 @@ class MasterServiceConfigBuilder {
     uint64_t weight_import_idle_timeout_ms_ = 5 * 60 * 1000;
     bool enable_oplog_snapshot_ = false;
     uint64_t snapshot_chunk_object_count_ = 1000000;
+    bool weight_lineage_oplog_capability_confirmed_ = false;
     uint64_t oplog_prune_chunk_batch_count_ = 10;
     uint64_t oplog_prune_max_batches_per_second_ = 50;
     int oplog_poll_interval_ms_ = 1000;
@@ -1030,6 +1060,18 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_max_kv_soft_pin_ttl(uint64_t ttl) {
         max_kv_soft_pin_ttl_ = ttl;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_default_weight_storage_policy(
+        WeightStoragePolicy policy) {
+        default_weight_storage_policy_ = policy;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_migration_cooldown_ms(
+        uint64_t cooldown_ms) {
+        weight_migration_cooldown_ms_ = cooldown_ms;
         return *this;
     }
 
@@ -1184,6 +1226,11 @@ class MasterServiceConfigBuilder {
         return *this;
     }
 
+    MasterServiceConfigBuilder& set_weight_lineage_oplog_capability_confirmed(
+        bool confirmed) {
+        weight_lineage_oplog_capability_confirmed_ = confirmed;
+        return *this;
+    }
     MasterServiceConfigBuilder& set_oplog_prune_chunk_batch_count(
         uint64_t count) {
         oplog_prune_chunk_batch_count_ = count;
@@ -1359,6 +1406,9 @@ class MasterServiceConfig {
     uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -1414,6 +1464,7 @@ class MasterServiceConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     uint64_t snapshot_chunk_object_count = 1000000;
+    bool weight_lineage_oplog_capability_confirmed = false;
     uint64_t oplog_prune_chunk_batch_count = 10;
     uint64_t oplog_prune_max_batches_per_second = 50;
     int oplog_poll_interval_ms = 1000;
@@ -1460,6 +1511,8 @@ class MasterServiceConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -1520,6 +1573,8 @@ class MasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
+        weight_lineage_oplog_capability_confirmed =
+            config.weight_lineage_oplog_capability_confirmed;
         oplog_prune_chunk_batch_count = config.oplog_prune_chunk_batch_count;
         oplog_prune_max_batches_per_second =
             config.oplog_prune_max_batches_per_second;
@@ -1580,6 +1635,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;
+    config.default_weight_storage_policy = default_weight_storage_policy_;
+    config.weight_migration_cooldown_ms = weight_migration_cooldown_ms_;
     config.weight_migration_max_members_per_round =
         weight_migration_max_members_per_round_;
     config.weight_migration_max_bytes_per_round =
@@ -1611,6 +1668,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.weight_import_idle_timeout_ms = weight_import_idle_timeout_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
+    config.weight_lineage_oplog_capability_confirmed =
+        weight_lineage_oplog_capability_confirmed_;
     config.oplog_prune_chunk_batch_count = oplog_prune_chunk_batch_count_;
     config.oplog_prune_max_batches_per_second =
         oplog_prune_max_batches_per_second_;

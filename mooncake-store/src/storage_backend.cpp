@@ -104,6 +104,7 @@ tl::expected<size_t, ErrorCode> WriteStreamFile(
     const StorageBackendInterface::StreamWriter& writer,
     const StorageBackendInterface::DiskErrorObserver& observer = {}) {
     auto fail = [&](ErrorCode code, int err, const char* op) {
+        errno = err;
         if (observer) observer(err, op);
         return tl::make_unexpected(code);
     };
