@@ -6,6 +6,11 @@ from mooncake.reshard.weight.store import (
     WeightSnapshotDescriptor,
     WeightStoreError,
 )
+from mooncake.reshard.weight.management import (
+    WeightAvailabilityState,
+    WeightManagementError,
+    WeightManagementErrorCode,
+)
 from mooncake.reshard.weight.storage_manifest import StoredWeightManifest
 
 from .helpers import (
@@ -14,6 +19,7 @@ from .helpers import (
     make_weight_store,
     source_manifests,
 )
+from .test_managed_revision import ManagedInMemoryStore
 
 
 class _SnapshotAdapter:
@@ -61,17 +67,24 @@ def _snapshot_descriptor(source: RuntimeInputs) -> WeightSnapshotDescriptor:
     )
 
 
+def _managed_weight_store():
+    return make_weight_store(ManagedInMemoryStore())
+
+
 def test_snapshot_writer_commits_one_stored_weight_manifest() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _managed_weight_store()
     source = source_manifests(dp=1, tp=2, weight_generation=7)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
+    assert writer.identity.namespace == "production"
+    assert writer.identity.resource_id == source.placement.resource_id
+    assert writer.identity.weight_generation == 7
 
     for binding in source.bindings:
         fragment = binding.fragments[0]
-        writer.write_tensor(
+        writer.weight_put_tensor(
             source.placement.tensors[0].tensor_id,
             fragment.placement_fragment_id,
         )
@@ -88,72 +101,72 @@ def test_snapshot_writer_commits_one_stored_weight_manifest() -> None:
 
 
 def test_snapshot_writer_retries_manifest_publish_after_commit_decision() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _managed_weight_store()
     source = source_manifests(dp=1, tp=2)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
 
     for binding in source.bindings:
         fragment = binding.fragments[0]
-        writer.write_tensor(
+        writer.weight_put_tensor(
             source.placement.tensors[0].tensor_id,
             fragment.placement_fragment_id,
         )
 
-    store.fail_key = writer.plan.manifest.manifest_key
+    store.fail_key = writer._plan.manifest.manifest_key
     with pytest.raises(WeightStoreError, match="manifest put failed"):
         writer.commit()
 
-    assert writer.plan.control_key in store.objects
-    assert writer.plan.manifest.manifest_key not in store.objects
+    assert writer._plan.control_key in store.objects
+    assert writer._plan.manifest.manifest_key not in store.objects
     assert all(
         operation.target.object_key in store.objects
-        for operation in writer.plan.operations
+        for operation in writer._plan.operations
     )
 
     store.fail_key = None
-    assert writer.commit() == writer.plan.manifest
+    assert writer.commit() == writer._plan.manifest
 
 
 def test_snapshot_writer_context_preserves_manifest_publish_retry() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _managed_weight_store()
     source = source_manifests(dp=1, tp=2)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
 
-    store.fail_key = writer.plan.manifest.manifest_key
+    store.fail_key = writer._plan.manifest.manifest_key
     with pytest.raises(WeightStoreError, match="manifest put failed"):
         with writer:
             for binding in source.bindings:
                 fragment = binding.fragments[0]
-                writer.write_tensor(
+                writer.weight_put_tensor(
                     source.placement.tensors[0].tensor_id,
                     fragment.placement_fragment_id,
                 )
             writer.commit()
 
-    assert writer.plan.control_key in store.objects
-    assert writer.plan.manifest.manifest_key not in store.objects
+    assert writer._plan.control_key in store.objects
+    assert writer._plan.manifest.manifest_key not in store.objects
     with pytest.raises(WeightStoreError, match="retry commit instead"):
         writer.abort()
 
     store.fail_key = None
-    assert writer.commit() == writer.plan.manifest
+    assert writer.commit() == writer._plan.manifest
 
 
 def test_snapshot_writer_rejects_commit_with_missing_fragment() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _managed_weight_store()
     source = source_manifests(dp=1, tp=2)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
     fragment = source.bindings[0].fragments[0]
-    writer.write_tensor(
+    writer.weight_put_tensor(
         source.placement.tensors[0].tensor_id,
         fragment.placement_fragment_id,
     )
@@ -161,17 +174,33 @@ def test_snapshot_writer_rejects_commit_with_missing_fragment() -> None:
     with pytest.raises(WeightStoreError, match="missing required fragments"):
         writer.commit()
 
-    assert writer.plan.manifest.manifest_key not in store.objects
+    assert writer._plan.manifest.manifest_key not in store.objects
     assert not any(
-        key.startswith(f"{writer.plan.manifest.group_id}/payload/")
+        key.startswith(f"{writer._plan.manifest.group_id}/payload/")
         for key in store.objects
     )
-    assert store.objects[writer.plan.control_key]
+    assert {metadata.availability for metadata in store.catalog.values()} == {
+        WeightAvailabilityState.DELETED
+    }
+
+
+class _WriterCleanupStore(ManagedInMemoryStore):
+    def delete_weight_revision(self, *args):
+        identity = self._identity(args)
+        group_id = self.catalog[identity].manifest.payload_group_id
+        for key, object_group in tuple(self.group_ids.items()):
+            if object_group == group_id and self.remove(key, force=True) != 0:
+                return None, int(WeightManagementErrorCode.DURABILITY_FAILED), 0
+        return super().delete_weight_revision(*args)
+
+
+def _cleanup_weight_store():
+    return make_weight_store(_WriterCleanupStore())
 
 
 def _payload_keys(store, writer) -> list[str]:
-    prefix = f"{writer.plan.manifest.group_id}/payload/"
-    return [key for key in store.objects if key.startswith(prefix)]
+    payload_keys = {fragment.object_key for fragment in writer._plan.manifest.fragments}
+    return [key for key in store.objects if key in payload_keys]
 
 
 def _fail_payload_existence_checks(store) -> None:
@@ -181,9 +210,9 @@ def _fail_payload_existence_checks(store) -> None:
 
 
 def test_snapshot_writer_abort_removes_payloads_of_failed_first_flush() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _cleanup_weight_store()
     source = source_manifests(dp=1, tp=1)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
@@ -191,20 +220,22 @@ def test_snapshot_writer_abort_removes_payloads_of_failed_first_flush() -> None:
     _fail_payload_existence_checks(store)
 
     with pytest.raises(WeightStoreError, match="payload existence check failed"):
-        writer.write_tensor(
+        writer.weight_put_tensor(
             source.placement.tensors[0].tensor_id,
             fragment.placement_fragment_id,
         )
 
     assert _payload_keys(store, writer) == []
-    assert writer.plan.manifest.manifest_key not in store.objects
-    assert b'"decision":"abort"' in store.objects[writer.plan.control_key]
+    assert writer._plan.manifest.manifest_key not in store.objects
+    assert (
+        store.catalog[writer.identity].availability is WeightAvailabilityState.DELETED
+    )
 
 
 def test_snapshot_writer_abort_is_retryable_after_cleanup_failure() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _cleanup_weight_store()
     source = source_manifests(dp=1, tp=1)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
@@ -213,9 +244,9 @@ def test_snapshot_writer_abort_is_retryable_after_cleanup_failure() -> None:
     remove = store.remove
     store.remove = lambda key, force=False: -1
 
-    # write_tensor() aborts on failure; the cleanup error keeps the original.
-    with pytest.raises(WeightStoreError, match="upload cleanup failed") as info:
-        writer.write_tensor(
+    # weight_put_tensor() aborts on failure; the cleanup error keeps the original.
+    with pytest.raises(WeightStoreError, match="durability failed") as info:
+        writer.weight_put_tensor(
             source.placement.tensors[0].tensor_id,
             fragment.placement_fragment_id,
         )
@@ -224,7 +255,7 @@ def test_snapshot_writer_abort_is_retryable_after_cleanup_failure() -> None:
     assert "payload existence check failed" in str(info.value.__cause__)
     assert len(_payload_keys(store, writer)) == 1
 
-    with pytest.raises(WeightStoreError, match="upload cleanup failed"):
+    with pytest.raises(WeightManagementError, match="durability failed"):
         writer.abort()
     assert len(_payload_keys(store, writer)) == 1
 
@@ -233,7 +264,7 @@ def test_snapshot_writer_abort_is_retryable_after_cleanup_failure() -> None:
 
     assert _payload_keys(store, writer) == []
     with pytest.raises(WeightStoreError, match="Weight snapshot is closed"):
-        writer.write_tensor(
+        writer.weight_put_tensor(
             source.placement.tensors[0].tensor_id,
             fragment.placement_fragment_id,
         )
@@ -241,29 +272,32 @@ def test_snapshot_writer_abort_is_retryable_after_cleanup_failure() -> None:
 
 
 def test_snapshot_writer_abort_before_any_upload_makes_no_store_calls() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _cleanup_weight_store()
     source = source_manifests(dp=1, tp=2)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _MismatchedTensorAdapter(source),
     )
     calls_before = list(store.calls)
 
     with pytest.raises(WeightStoreError, match="another tensor"):
-        writer.write_tensor("wrong-tensor", object())
+        writer.weight_put_tensor("wrong-tensor", object())
 
     assert store.calls == calls_before
-    assert writer.plan.control_key not in store.objects
+    assert (
+        store.catalog[writer.identity].availability is WeightAvailabilityState.DELETED
+    )
+    assert writer._plan.control_key not in store.objects
     writer.abort()
     assert store.calls == calls_before
     with pytest.raises(WeightStoreError, match="Weight snapshot is closed"):
-        writer.write_tensor("wrong-tensor", object())
+        writer.weight_put_tensor("wrong-tensor", object())
 
 
 def test_snapshot_writer_context_abort_before_upload_skips_store() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _cleanup_weight_store()
     source = source_manifests(dp=1, tp=2)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     )
@@ -274,50 +308,49 @@ def test_snapshot_writer_context_abort_before_upload_skips_store() -> None:
             raise RuntimeError("caller failed")
 
     assert store.calls == calls_before
+    assert (
+        store.catalog[writer.identity].availability is WeightAvailabilityState.DELETED
+    )
     with pytest.raises(WeightStoreError, match="Weight snapshot is closed"):
         writer.commit()
 
 
 def test_snapshot_writer_rejects_fragment_for_another_tensor() -> None:
-    _, weight_store = make_weight_store()
+    _, weight_store = _managed_weight_store()
     source = source_manifests(dp=1, tp=2)
-    writer = weight_store.begin_weight_snapshot(
+    writer = weight_store.weight_put(
         _snapshot_descriptor(source),
         _MismatchedTensorAdapter(source),
     )
 
     with pytest.raises(WeightStoreError, match="another tensor"):
-        writer.write_tensor("wrong-tensor", object())
+        writer.weight_put_tensor("wrong-tensor", object())
 
 
 def test_snapshot_writer_context_commits() -> None:
-    store, weight_store = make_weight_store()
+    store, weight_store = _managed_weight_store()
     source = source_manifests(dp=1, tp=2, weight_generation=7)
 
-    with weight_store.begin_weight_snapshot(
+    with weight_store.weight_put(
         _snapshot_descriptor(source),
         _SnapshotAdapter(source),
     ) as writer:
         for binding in source.bindings:
             fragment = binding.fragments[0]
-            writer.write_tensor(
+            writer.weight_put_tensor(
                 source.placement.tensors[0].tensor_id,
                 fragment.placement_fragment_id,
             )
 
-    assert writer.plan.manifest.manifest_key in store.objects
+    assert writer._plan.manifest.manifest_key in store.objects
 
 
-def test_native_store_exposes_explicit_snapshot_writer_only() -> None:
+def test_native_store_does_not_expose_weight_writer_shortcuts() -> None:
     native_store = pytest.importorskip("mooncake.store")
-    source = source_manifests(dp=1, tp=2, weight_generation=7)
     raw_store = native_store.MooncakeDistributedStore()
-    writer = raw_store.begin_weight_snapshot(
-        _snapshot_descriptor(source),
-        _SnapshotAdapter(source),
-    )
 
-    assert hasattr(writer, "write_tensor")
+    assert not hasattr(raw_store, "begin_weight_snapshot")
+    assert not hasattr(raw_store, "begin_managed_weight_snapshot")
     for name in (
         "get_tensor_with_parallelism",
         "batch_get_tensor_with_parallelism",
