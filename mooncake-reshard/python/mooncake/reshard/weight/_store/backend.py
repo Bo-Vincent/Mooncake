@@ -107,7 +107,7 @@ class StoreBackend:
     def __init__(self, raw: object) -> None:
         self._raw = raw
 
-    def get(self, key: str) -> bytes:
+    def weight_get_object(self, key: str) -> bytes:
         result = self._call("get", key)
         if isinstance(result, bytearray):
             return bytes(result)
@@ -115,19 +115,19 @@ class StoreBackend:
             return result
         raise WeightStoreError(f"get returned invalid payload for {key}")
 
-    def put(self, key: str, value: bytes, config: object) -> int:
+    def weight_put_object(self, key: str, value: bytes, config: object) -> int:
         return self._status("put", key, value, config)
 
-    def remove(self, key: str, *, force: bool) -> int:
+    def weight_remove_object(self, key: str, *, force: bool) -> int:
         return self._status("remove", key, force=force)
 
-    def is_exist(self, key: str) -> int:
+    def weight_is_exist_object(self, key: str) -> int:
         result = self._call("is_exist", key)
         if type(result) is not int:
             raise WeightStoreError(f"is_exist returned invalid status for {key}")
         return result
 
-    def batch_is_exist(self, keys: Sequence[str]) -> Optional[tuple[int, ...]]:
+    def weight_batch_is_exist(self, keys: Sequence[str]) -> Optional[tuple[int, ...]]:
         candidate = self._optional_method("batch_is_exist")
         if candidate is None:
             return None
@@ -136,7 +136,7 @@ class StoreBackend:
             raise WeightStoreError(f"existence check failed: {result}")
         return self._int_sequence(result, "batch_is_exist")
 
-    def batch_put_from(
+    def weight_batch_put_from(
         self,
         keys: Sequence[str],
         addresses: Sequence[int],
@@ -425,7 +425,7 @@ class StoreBackend:
             )
         )
 
-    def get_into_ranges(
+    def weight_get_into_ranges(
         self,
         addresses: Sequence[int],
         all_keys: Sequence[Sequence[str]],

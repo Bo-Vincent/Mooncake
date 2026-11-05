@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from types import TracebackType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from ...contracts import ParticipantId, PlacementFragmentId
 from ..storage_manifest import StoredWeightManifest
+from ..management import (
+    WeightManagementError,
+    WeightManagementTransportError,
+    WeightRevisionIdentity,
+    WeightStoragePolicy,
+)
 from .contracts import UploadReceipt, WeightUploadPlan
 from .errors import WeightStoreError
 from .snapshot import (
@@ -14,6 +20,7 @@ from .snapshot import (
     WeightSnapshotDescriptor,
     _require_nonempty_string,
 )
+from .upsert import WeightUpsertContext
 
 if TYPE_CHECKING:
     from .store import WeightStore
@@ -28,6 +35,49 @@ class WeightStoreWriter:
         snapshot: WeightSnapshotDescriptor,
         adapter: WeightSnapshotAdapter,
     ) -> None:
+        self._initialize(
+            weight_store,
+            snapshot,
+            adapter,
+            tenant_id="default",
+            policy=None,
+            upsert=None,
+            snapshot_only=True,
+        )
+
+    @classmethod
+    def _for_revision(
+        cls,
+        weight_store: WeightStore,
+        snapshot: WeightSnapshotDescriptor,
+        adapter: WeightSnapshotAdapter,
+        *,
+        tenant_id: str,
+        policy: Optional[WeightStoragePolicy],
+        upsert: Optional[WeightUpsertContext] = None,
+    ) -> WeightStoreWriter:
+        writer = cls.__new__(cls)
+        writer._initialize(
+            weight_store,
+            snapshot,
+            adapter,
+            tenant_id=tenant_id,
+            policy=policy,
+            upsert=upsert,
+        )
+        return writer
+
+    def _initialize(
+        self,
+        weight_store: WeightStore,
+        snapshot: WeightSnapshotDescriptor,
+        adapter: WeightSnapshotAdapter,
+        *,
+        tenant_id: str,
+        policy: Optional[WeightStoragePolicy],
+        upsert: Optional[WeightUpsertContext],
+        snapshot_only: bool = False,
+    ) -> None:
         self._weight_store = weight_store
         self.snapshot = snapshot
         self._adapter = adapter
@@ -35,11 +85,27 @@ class WeightStoreWriter:
         self._placement = self._source.placement
         self._bindings = tuple(self._source.bindings)
         self._validate_source_identity()
-        self._plan = weight_store.plan_upload(
-            self._placement,
-            self._bindings,
-            namespace=snapshot.namespace,
-        )
+        self._upsert = upsert
+        if snapshot_only:
+            self._plan = weight_store.plan_upload(
+                self._placement, self._bindings, namespace=snapshot.namespace
+            )
+        elif upsert is None:
+            self._plan = weight_store._begin_weight_put(
+                self._placement,
+                self._bindings,
+                namespace=snapshot.namespace,
+                tenant_id=tenant_id,
+                policy=policy,
+            )
+        else:
+            self._plan = weight_store._begin_weight_upsert(
+                self._placement,
+                self._bindings,
+                namespace=snapshot.namespace,
+                policy=policy,
+                context=upsert,
+            )
         self._binding_by_participant = {
             binding.participant_id: binding for binding in self._bindings
         }
@@ -68,12 +134,21 @@ class WeightStoreWriter:
         self._commit_decision_may_exist = False
 
     @property
-    def plan(self) -> WeightUploadPlan:
-        """Return the immutable upload plan owned by this writer."""
+    def identity(self) -> WeightRevisionIdentity:
+        """Return the Store-issued identity for this revision."""
 
-        return self._plan
+        identity = self._plan.management_identity
+        if identity is None:
+            raise WeightStoreError("weight writer has no revision identity")
+        return identity
 
-    def write_tensor(
+    @property
+    def request_id(self) -> Optional[str]:
+        """Return the durable replacement request ID for an upsert writer."""
+
+        return None if self._upsert is None else self._upsert.request_id
+
+    def weight_put_tensor(
         self,
         tensor_id: str,
         tensor: object,
@@ -128,6 +203,12 @@ class WeightStoreWriter:
             raise
         return tuple(flushed)
 
+    write_tensor = weight_put_tensor
+
+    @property
+    def plan(self) -> WeightUploadPlan:
+        return self._plan
+
     def commit(self) -> StoredWeightManifest:
         """Publish the manifest only after every selected fragment is written."""
 
@@ -151,11 +232,19 @@ class WeightStoreWriter:
             error = WeightStoreError("Weight snapshot has unflushed participants")
             self._abort_after_failure(error)
             raise error
-        manifest = self._weight_store._commit_upload_from_writer(
-            self._plan,
-            self._receipts,
-            on_commit_decision_may_exist=self._mark_commit_decision_may_exist,
-        )
+        if self._upsert is None:
+            manifest = self._weight_store._weight_put_commit(
+                self._plan,
+                self._receipts,
+                on_commit_decision_may_exist=self._mark_commit_decision_may_exist,
+            )
+        else:
+            manifest = self._weight_store._weight_upsert_commit(
+                self._plan,
+                self._receipts,
+                self._upsert,
+                on_commit_decision_may_exist=self._mark_commit_decision_may_exist,
+            )
         self._closed = True
         self._committed = True
         return manifest
@@ -173,9 +262,12 @@ class WeightStoreWriter:
         self._closed = True
         # A failed upload() may have stored payloads without returning receipts,
         # so once any upload has started, clean up the whole plan even when no
-        # receipts were collected. Before that, nothing exists in the Store.
-        if self._upload_started:
-            self._weight_store.abort_upload(self._plan, self._receipts)
+        # receipts were collected. Retire an import claim even before upload.
+        if self._upload_started or self._plan.management_identity is not None:
+            if self._upsert is None:
+                self._weight_store._weight_put_abort(self._plan, self._receipts)
+            else:
+                self._weight_store._weight_upsert_abort(self._upsert)
         self._aborted = True
 
     def _abort_after_failure(self, error: BaseException) -> None:
@@ -183,7 +275,11 @@ class WeightStoreWriter:
 
         try:
             self.abort()
-        except WeightStoreError as cleanup_error:
+        except (
+            WeightStoreError,
+            WeightManagementError,
+            WeightManagementTransportError,
+        ) as cleanup_error:
             raise WeightStoreError(
                 f"{cleanup_error}; original error: {type(error).__name__}: {error}"
             ) from error
@@ -212,7 +308,7 @@ class WeightStoreWriter:
         # Set before upload() so a flush that fails after storing payloads is
         # still cleaned up by abort().
         self._upload_started = True
-        receipts = self._weight_store.upload(
+        receipts = self._weight_store._weight_put_payload(
             self._plan,
             self._placement,
             binding,

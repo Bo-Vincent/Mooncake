@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import gc
+import hashlib
 import weakref
 
 import pytest
@@ -253,3 +254,27 @@ def test_upload_plan_rejects_payload_outside_its_upload_transaction() -> None:
             control_key=plan.control_key,
             operations=(operation,),
         )
+
+
+def test_upload_plan_assigns_one_stable_affinity_per_logical_tensor() -> None:
+    sources = tp_manifests(
+        tp=2,
+        dp=1,
+        pp_rank=0,
+        ep_rank=0,
+        address_base=0x10000,
+        worker_prefix="source",
+    )
+
+    first = plan_weight_upload(sources.placement, sources.bindings)
+    second = plan_weight_upload(sources.placement, sources.bindings)
+
+    affinity_ids = {operation.residency_affinity_id for operation in first.operations}
+    assert len(affinity_ids) == 1
+    logical_names = (sources.placement.tensors[0].tensor_id,)
+    assert affinity_ids == {
+        hashlib.sha256("\0".join(logical_names).encode()).hexdigest()
+    }
+    assert [operation.residency_affinity_id for operation in first.operations] == [
+        operation.residency_affinity_id for operation in second.operations
+    ]
