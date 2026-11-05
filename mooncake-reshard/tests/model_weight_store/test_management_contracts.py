@@ -139,8 +139,37 @@ def test_error_mapping_retains_domain_code() -> None:
     assert "stale generation" in str(error)
 
 
+def test_backend_maps_domain_errors_without_collapsing_transport_errors() -> None:
+    class Raw:
+        def get_weight_revision(self, *args):
+            return None, int(WeightManagementErrorCode.STALE_GENERATION), 0
+
+    with pytest.raises(WeightManagementError) as error:
+        StoreBackend(Raw()).weight_get_metadata(_metadata().identity)
+    assert error.value.code is WeightManagementErrorCode.STALE_GENERATION
 
 
+def test_backend_converts_bounded_list_page() -> None:
+    view = WeightRevisionView(
+        metadata=_metadata(),
+        active_lease_count=0,
+        nearest_lease_expiry_ms=None,
+    )
+
+    class Raw:
+        def list_weight_revisions(self, *args):
+            assert args[-2:] == ("cursor", 17)
+            return WeightRevisionPage((view,), "next"), 0, 0
+
+    page = StoreBackend(Raw()).weight_list(
+        tenant_id="tenant-a",
+        namespace="production",
+        resource_id="llama-70b",
+        page_token="cursor",
+        limit=17,
+    )
+    assert page.revisions == (view,)
+    assert page.next_page_token == "next"
 
 
 @pytest.mark.parametrize("value", ["A" * 64, "0" * 63, "g" * 64])
