@@ -1043,5 +1043,25 @@ TEST(LocalSsdMountLockTest,
     EXPECT_EQ(mount_lock.EntryCountForTesting(), 0u);
 }
 
+TEST(LocalSsdManagerTest, ColdReservationsCannotOversubscribeCapacity) {
+    LocalSsdManager manager;
+    const UUID owner{987, 654};
+    ASSERT_TRUE(manager.RegisterClient(owner, "ep-1:9000") == ErrorCode::OK);
+    ASSERT_TRUE(manager.ReportCapacity(owner, 17));
+    std::atomic<int> admitted{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 64; ++i)
+        threads.emplace_back([&] {
+            if (manager.TryReserveColdWrite(owner, 1)) ++admitted;
+        });
+    for (auto& thread : threads) thread.join();
+    EXPECT_EQ(admitted.load(), 17);
+    EXPECT_EQ(manager.GetUsage(owner)->used_bytes, 17);
+    EXPECT_FALSE(manager.TryReserveColdWrite(owner, 1));
+    EXPECT_TRUE(manager.AdjustUsedBytes(owner, -1));
+    EXPECT_TRUE(manager.TryReserveColdWrite(owner, 1));
+    EXPECT_FALSE(manager.TryReserveColdWrite(owner, UINT64_MAX));
+}
+
 }  // namespace
 }  // namespace mooncake
