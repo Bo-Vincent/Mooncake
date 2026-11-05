@@ -637,6 +637,14 @@ class Client {
 
     WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> BeginWeightUpsert(
+        const BeginWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> CommitWeightUpsert(
+        const CommitWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> AbortWeightUpsert(
+        const AbortWeightUpsertRequest& request);
+    WeightRpcResult<WeightLineageMetadata> GetWeightLineage(
+        const GetWeightLineageRequest& request);
     WeightRpcResult<WeightRevisionMetadata> CommitWeightImport(
         const CommitWeightImportRequest& request);
     WeightRpcResult<WeightRevisionMetadata> AbortWeightImport(
@@ -645,6 +653,8 @@ class Client {
         const GetWeightRevisionRequest& request);
     WeightRpcResult<ListWeightRevisionsResponse> ListWeightRevisions(
         const ListWeightRevisionsRequest& request);
+    WeightRpcResult<WeightRevisionMetadata> UpdateWeightPolicy(
+        const UpdateWeightPolicyRequest& request);
     WeightRpcResult<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightRpcResult<WeightRevisionLease> RenewWeightRevisionLease(
