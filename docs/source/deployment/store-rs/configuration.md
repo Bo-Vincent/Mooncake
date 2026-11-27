@@ -333,6 +333,14 @@ Embedded route authorities maintain in-memory indexes for scope and reuse-identi
 - `route_topk` is **not** the same as write-side `replica_count`
 - the runtime rejects `route_topk < 2`
 
+Route publication retries recognize an already installed, identical route as
+successful when the original expected version is absent or older than the
+published version. Equality includes the route version and complete replica
+identities, including allocation IDs and checksums. This lets a timed-out
+request recover its own successful publication without accepting a different
+writer's route or repeating index updates. Delete requests and delete-marker
+fences retain their existing CAS rules.
+
 Startup bootstrap is metadata-authoritative:
 
 - admin-managed tenant policy is the preferred source for tenant-scoped routing

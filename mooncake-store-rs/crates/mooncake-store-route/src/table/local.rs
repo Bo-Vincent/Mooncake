@@ -354,7 +354,13 @@ impl LocalRouteTable {
             _ => false,
         };
         let marker_blocked = self.delete_marker_blocks_insert(key, next);
-        if !matches || marker_blocked {
+        // A timed-out publish can be retried after its exact route is already installed.
+        let replayed = next.is_some_and(|route| {
+            route.state != RouteState::Tombstone
+                && current.as_ref() == Some(route)
+                && expected.is_none_or(|version| version < route.version)
+        });
+        if (!matches && !replayed) || marker_blocked {
             if marker_blocked {
                 record_delete_marker_event("blocked_stale_route", 1);
             }
@@ -369,7 +375,11 @@ impl LocalRouteTable {
             return result;
         }
 
-        let applied_delete_version = self.apply_update(key, next, expected);
+        let applied_delete_version = if replayed {
+            None
+        } else {
+            self.apply_update(key, next, expected)
+        };
         let result = CasResult {
             applied: true,
             current: next
@@ -683,6 +693,68 @@ mod tests {
             cold_backing: None,
             nof_backing: None,
         }
+    }
+
+    #[test]
+    fn publish_cas_replay_accepts_identical_created_route() {
+        let key = ObjectKey::new("publish-replay-create");
+        let mut route = test_route(&key, 1);
+        route.replicas[0].allocation_id = Some(41);
+        let mut table = LocalRouteTable::default();
+        let applied = table.compare_and_swap(&key, None, Some(&route));
+        assert!(applied.applied);
+        let owner_epoch = table.owner_epochs.clone();
+
+        assert_eq!(table.compare_and_swap(&key, None, Some(&route)), applied);
+        assert_eq!(table.owner_epochs, owner_epoch);
+    }
+
+    #[test]
+    fn publish_cas_replay_accepts_identical_updated_route() {
+        let key = ObjectKey::new("publish-replay-update");
+        let old = test_route(&key, 1);
+        let mut updated = test_route(&key, 2);
+        updated.replicas[0].allocation_id = Some(42);
+        let mut table = LocalRouteTable::default();
+        assert!(table.compare_and_swap(&key, None, Some(&old)).applied);
+        let applied = table.compare_and_swap(&key, Some(old.version), Some(&updated));
+        assert!(applied.applied);
+        let owner_epoch = table.owner_epochs.clone();
+
+        assert_eq!(
+            table.compare_and_swap(&key, Some(old.version), Some(&updated)),
+            applied
+        );
+        assert_eq!(table.owner_epochs, owner_epoch);
+    }
+
+    #[test]
+    fn publish_cas_replay_preserves_conflicts_for_different_routes() {
+        let key = ObjectKey::new("publish-replay-conflict");
+        let mut route = test_route(&key, 2);
+        route.replicas[0].allocation_id = Some(42);
+        let mut table = LocalRouteTable::default();
+        assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
+        let mut other_allocation = route.clone();
+        other_allocation.replicas[0].allocation_id = Some(43);
+        let mut other_payload = route.clone();
+        other_payload.replicas[0].checksum = Some(43);
+        let mut other_version = route.clone();
+        other_version.version = RouteVersion(3);
+
+        for next in [other_allocation, other_payload, other_version] {
+            for expected in [None, Some(RouteVersion(1))] {
+                let conflict = table.compare_and_swap(&key, expected, Some(&next));
+                assert!(!conflict.applied);
+                assert_eq!(conflict.current, Some(route.clone()));
+            }
+        }
+        assert!(
+            !table
+                .compare_and_swap(&key, Some(RouteVersion(3)), Some(&route))
+                .applied
+        );
+        assert_eq!(table.get(&key), Some(route));
     }
 
     #[test]
