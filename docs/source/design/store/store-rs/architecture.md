@@ -89,6 +89,15 @@ The route crate is split into three route-specific layers:
 - `table`: single-authority local route table storage, CAS, and indexes
 - `mesh`: distributed route-authority protocol, including Embedded WRH selection, primary CAS, mirror/repair/fallback, local authority binding, and per-authority table registration
 
+The local route table partitions its route, allocation-start, scope, and reuse
+maps into 64 internal hash maps. Growth rehashes an individual partition rather
+than the entire authority's map. Scope and reuse member keys use ordered sets
+to avoid a single large member hash-table resize. The existing authority lock
+still covers each update and its indexes, owner epochs, and delete markers;
+internal partitioning does not introduce independent lock domains or change
+the authority-wide delete-marker budget. It reduces the amount of work in one
+resize without guaranteeing a fixed latency bound at arbitrary table sizes.
+
 Each route authority maintains an exact `replica owner -> ordered object key` index. Owner maintenance
 queries use cursor pagination with a fixed 256-route default and maximum page size; compatibility
 maintenance visitors consume these bounded pages until the response omits `next_cursor`.

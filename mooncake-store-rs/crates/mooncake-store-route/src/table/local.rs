@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::ops::Bound;
 
@@ -9,6 +9,7 @@ use mooncake_store_core::{
     RouteVersion, StoreError,
 };
 
+use super::sharded::ShardedMap;
 use crate::metrics::record_cas_outcome;
 use crate::metrics::{record_delete_marker_event, record_delete_marker_state};
 use crate::table::{DeleteMarkerSnapshot, DeleteMarkerStore, RouteGaugeSnapshot};
@@ -24,12 +25,12 @@ fn route_has_materialized_cold_backing(route: &ObjectRoute) -> bool {
 
 #[derive(Default)]
 pub(crate) struct LocalRouteTable {
-    routes: HashMap<String, ObjectRoute>,
+    routes: ShardedMap<String, ObjectRoute>,
     owner_index: HashMap<ClientRuntimeId, BTreeSet<String>>,
-    allocation_start_index: HashMap<AllocationRouteStart, BTreeSet<String>>,
+    allocation_start_index: ShardedMap<AllocationRouteStart, BTreeSet<String>>,
     owner_epochs: HashMap<ClientRuntimeId, u64>,
-    scope_index: HashMap<NamespaceScope, HashSet<String>>,
-    reuse_index: HashMap<ReuseIdentity, HashSet<String>>,
+    scope_index: ShardedMap<NamespaceScope, BTreeSet<String>>,
+    reuse_index: ShardedMap<ReuseIdentity, BTreeSet<String>>,
     delete_markers: DeleteMarkerStore,
     gauges: RouteGaugeSnapshot,
 }
@@ -107,7 +108,7 @@ impl LocalRouteTable {
 
     pub(crate) fn contains_many(&self, keys: &[ObjectKey]) -> Vec<bool> {
         keys.iter()
-            .map(|key| self.routes.contains_key(&key.0))
+            .map(|key| self.routes.get(&key.0).is_some())
             .collect()
     }
 
@@ -592,7 +593,7 @@ impl LocalRouteTable {
             .map(AllocationRouteStart::from)
             .collect::<BTreeSet<_>>()
         {
-            remove_ordered_index_key(&mut self.allocation_start_index, &start, key.0.as_str());
+            remove_index_key(&mut self.allocation_start_index, &start, key.0.as_str());
         }
         if let Some(scope) = route.namespace.as_ref() {
             remove_index_key(&mut self.scope_index, scope, key.0.as_str());
@@ -618,7 +619,7 @@ fn remove_ordered_index_key<K: Eq + Hash>(
 }
 
 fn remove_index_key<K: Eq + Hash>(
-    index: &mut HashMap<K, HashSet<String>>,
+    index: &mut ShardedMap<K, BTreeSet<String>>,
     identity: &K,
     key: &str,
 ) {
@@ -758,6 +759,54 @@ mod tests {
     }
 
     #[test]
+    fn route_index_growth_preserves_scope_reuse_and_cleanup() {
+        let scope = NamespaceScope::new("default", "default", "default");
+        let mut table = LocalRouteTable::with_delete_marker_budget(4096);
+        let mut routes = Vec::new();
+        for index in 0..256 {
+            let key = ObjectKey::new(format!("default::growth-{index:03}"));
+            let mut route = test_route(&key, 1);
+            route.namespace = Some(scope.clone());
+            route.logical_key = Some(format!("growth-{index:03}"));
+            route.canonical_key = Some("shared-growth".to_string());
+            route.replicas[0].allocation_id = Some(index + 1);
+            route.replicas[0].segment_offset = index * 100;
+            assert!(table.compare_and_swap(&key, None, Some(&route)).applied);
+            routes.push(route);
+        }
+        let reuse = route_reuse_identity(&routes[0]).unwrap();
+        assert_eq!(table.list_in_scope(&scope), routes);
+        assert_eq!(table.list_reuse_candidates(&reuse), routes);
+        for route in &routes {
+            let identity = AllocationRouteIdentity {
+                owner: route.replicas[0].owner.clone(),
+                segment_name: route.replicas[0].segment_name.clone(),
+                offset_bytes: route.replicas[0].segment_offset,
+                length_bytes: route.replicas[0].length,
+                allocation_id: route.replicas[0].allocation_id.unwrap(),
+            };
+            assert_eq!(
+                table.allocation_route_references(&[identity]).unwrap(),
+                vec![AllocationRouteReferenceState::Exact]
+            );
+            assert!(
+                table
+                    .compare_and_swap(&route.key, Some(route.version), None)
+                    .applied
+            );
+        }
+        assert!(table.list_routes().is_empty());
+        assert!(table.list_in_scope(&scope).is_empty());
+        assert!(table.list_reuse_candidates(&reuse).is_empty());
+        assert_eq!(table.allocation_start_index.values().count(), 0);
+        assert_eq!(table.scope_index.values().count(), 0);
+        assert_eq!(table.reuse_index.values().count(), 0);
+        let markers = table.delete_marker_snapshot();
+        assert!(markers.entries > 0);
+        assert!(markers.accounted_bytes <= markers.budget_bytes);
+    }
+
+    #[test]
     fn cas_outcomes_are_reported_to_the_event_sink() {
         let _guard = METRICS_TEST_LOCK.lock().unwrap();
         let sink = Arc::new(RecordingRouteMetricsSink::default());
@@ -793,7 +842,7 @@ mod tests {
 
     fn assert_gauges_match_routes(table: &LocalRouteTable) {
         let mut expected = RouteGaugeSnapshot::default();
-        for (key, route) in &table.routes {
+        for (key, route) in table.routes.iter() {
             let tenant = key
                 .split_once("::")
                 .or_else(|| key.split_once('/'))
