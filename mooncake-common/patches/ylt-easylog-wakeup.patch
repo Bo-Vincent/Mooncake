@@ -1,0 +1,10 @@
+diff --git a/include/ylt/easylog/appender.hpp b/include/ylt/easylog/appender.hpp
+--- a/include/ylt/easylog/appender.hpp
++++ b/include/ylt/easylog/appender.hpp
+@@ -287,4 +287,6 @@ class appender {
+   void write(record_t &&r) {
++    // Serialize enqueue with the consumer's predicate check and wait.
++    std::lock_guard guard(que_mtx_);
+     queue_.enqueue(std::move(r));
+     cnd_.notify_one();
+   }

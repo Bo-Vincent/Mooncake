@@ -26,11 +26,15 @@ else()
 endif()
 
 set(YLT_COMMIT 54f9c0642386e7860e8e11ada698c484dc562d7d)
+find_package(Git REQUIRED)
 FetchContent_Declare(
   yalantinglibs
   URL ${GH_MIRROR}https://github.com/alibaba/yalantinglibs/archive/${YLT_COMMIT}.tar.gz
   URL_HASH
-    SHA256=11040b1d3f859599e5453ef7e9b5f84f8afa2388b057330f4c667973e5b20f01)
+    SHA256=11040b1d3f859599e5453ef7e9b5f84f8afa2388b057330f4c667973e5b20f01
+  # Backport the async logger wakeup fix until the pinned YLT includes it.
+  PATCH_COMMAND ${GIT_EXECUTABLE} apply
+                ${CMAKE_CURRENT_LIST_DIR}/patches/ylt-easylog-wakeup.patch)
 
 # Exclude from install for CMake before 3.28
 FetchContent_GetProperties(yalantinglibs)
