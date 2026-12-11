@@ -566,3 +566,22 @@ This preserves compatibility for integrations that expect a dummy client / exter
 - Read the [Python API](../../../api-reference/python/store-rs.md) for the Python layer
 - Read [testing and validation](../../../deployment/store-rs/testing.md) for scenarios and fault-injection coverage
 - Read `crates/mooncake-store-e2e/src/main.rs` for a complete runnable example
+
+## Immutable model snapshots
+
+Python `WeightStore` selects the independent RS executor through
+`MOONCAKE_STORE_BACKEND=rs`. The executor shares manifest contracts and pure
+planning with Reshard; it owns upload transactions, buffer registration, and
+range-load execution. Tensor, raw-buffer, and ranged-read APIs remain available.
+
+Snapshot object routes persist a three-field storage policy: `with_hard_pin`,
+`group_ids`, and `data_type`. The policy survives route RPCs, cold manifests, and
+NoF recovery. Hard-pinned objects resist overwrite, automatic eviction, and
+ordinary removal; explicit forced removal supports abort and snapshot cleanup.
+Group IDs are object tags; cleanup removes the known manifest payload keys.
+
+This snapshot API does not maintain revision registries, leases, residency
+policies, or background reconciliation. C++ and RS exchange the same immutable
+manifest format after the corresponding objects are available in the selected
+backend. The format does not merge their online object namespaces. Upgrade
+clients and storage owners together before using this policy.

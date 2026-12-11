@@ -399,9 +399,17 @@ every required fragment succeeds, `commit()` publishes the single
 
 ### Public API Migration
 
-This release removes the public `*_with_parallelism` API family and its helper
+Import `WeightStore` and its public snapshot contracts from `mooncake.store` to
+use `MOONCAKE_STORE_BACKEND=cpp|rs`, selected before import. The backends expose
+the same snapshot APIs and exchange the same manifest format, with independent
+execution implementations. The older `mooncake.reshard.weight.store` entry
+continues to expose the C++ executor directly.
+
+Both backends remove the public `*_with_parallelism` API family and its helper
 types `ParallelAxis`, `TensorParallelism`, and `ReadTarget`. This is a breaking
-change for applications using the former multi-axis tensor API. Weight snapshot
+change for applications using the former multi-axis tensor API. Legacy tensor objects
+require explicit re-export into snapshots; they are not automatically converted.
+Weight snapshot
 writers now use the explicit lifecycle:
 
 ```python

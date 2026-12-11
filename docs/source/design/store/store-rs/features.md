@@ -114,17 +114,20 @@ Design boundary:
 - values larger than the configured cache block size bypass the cache
 - metadata keyspace remains the authoritative read/write isolation boundary, and runtime coverage now includes a regression test that verifies the same object key can be written and read independently in separate keyspaces
 
-### Tensor parallel reconstruction
+### Weight snapshot reconstruction
 
-The Python tensor-parallel read path reconstructs missing full or shard targets from stored shard objects when no direct object already matches the requested layout.
+The Python `WeightStore` snapshot API plans reads from a portable manifest and
+reconstructs full or sharded targets across tensor-parallel layouts.
 
 What it provides:
 
-- manifest-guided shard discovery for writer partitions and tensor parallelism layouts
-- metadata-prefix reads for shard planning, so reconstruction can inspect dtype, shape, split dimension, and payload length without reading each full shard payload first
-- request-scoped route-query reuse between shard discovery and `get_into_ranges` data transfer
-- batch full `_into` reconstruction that combines multiple caller buffers into one ranged-read request where possible
-- contiguous range planning for split dimension `0` and strided range planning for non-leading split dimensions
+- manifest-guided planning using tensor shapes, shard placement, and payload byte ranges
+- the same snapshot API selected through `MOONCAKE_STORE_BACKEND=cpp|rs`
+- ranged reads into caller buffers through the independent RS executor
+
+The former RS `*_with_parallelism` interfaces are removed without compatibility
+aliases. See the [snapshot API](../../../api-reference/python/store-rs.md#model-weight-snapshots)
+for usage and migration boundaries.
 
 ## Routing
 

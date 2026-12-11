@@ -46,6 +46,12 @@ allocation guard before Store I/O.
 
 ## Execution Boundary
 
+The `mooncake.store.WeightStore` entry selects C++ or RS with the same backend
+setting as KV operations. Both implementations consume the same upload plan,
+manifest schema, and logical range planner. The RS executor independently owns
+registration, upload, load, transaction, and writer state; it calls the RS native
+object APIs and does not delegate execution to the C++ weight facade.
+
 The Store writer performs payload writes, registration, transaction commit/abort,
 and Store-to-runtime reads. These layers consume `WeightUploadPlan`; they do
 not infer model layouts or parallelism from Store keys.

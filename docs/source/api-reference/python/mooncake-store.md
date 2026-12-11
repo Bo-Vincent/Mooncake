@@ -927,13 +927,17 @@ for the configuration and execution boundaries.
 
 ## Model Weight Snapshot API
 
-Heterogeneous model-weight snapshots use the manifest-backed Reshard API.
+Heterogeneous model-weight snapshots use the common `mooncake.store` entry.
+Like KV operations, `MOONCAKE_STORE_BACKEND=cpp|rs` selects the implementation
+before the first import. Both backends expose the same snapshot method
+signatures, return contracts, and errors. Their execution implementations are
+independent; the manifest, descriptor, and logical planning contracts are shared.
 The framework adapter owns model semantics and exports a complete source
 placement plus live runtime bindings. Mooncake Store persists the resulting
 payloads and the immutable stored manifest.
 
 ```python
-from mooncake.reshard.weight.store import WeightStore
+from mooncake.store import WeightStore
 
 weight_store = WeightStore(store)
 session = weight_store.begin_weight_snapshot(descriptor, adapter)
@@ -943,6 +947,9 @@ manifest = session.commit()
 
 `MooncakeDistributedStore.begin_weight_snapshot(descriptor, adapter)` provides
 the same session for callers that already hold the native Store object.
+The existing `mooncake.reshard.weight.store.WeightStore` import remains the C++
+executor compatibility entry; use `mooncake.store.WeightStore` for backend
+selection. The RS path does not load the C++ native Store.
 
 `write_tensor()` validates the adapter-selected source fragments against the
 session placement and runtime bindings. `commit()` publishes one
@@ -955,6 +962,10 @@ placement and runtime binding manifests.
 PR [#3772](https://github.com/kvcache-ai/Mooncake/pull/3772) removed the public
 `*_with_parallelism` API family and the
 associated `ParallelAxis`, `TensorParallelism`, and `ReadTarget` helper types.
+Store-RS now follows the same removal; weight applications use the common
+snapshot entry with `MOONCAKE_STORE_BACKEND=cpp|rs`. Legacy parallel-tensor headers and keys are not stored
+weight manifests: re-export from the authoritative model or checkpoint and
+verify the new snapshot before retiring the old data or wheel.
 Applications that create heterogeneous model-weight snapshots migrate their
 write path to `begin_weight_snapshot()`, `write_tensor()`, and `commit()`.
 The writer creates manifest-managed payload fragments and one

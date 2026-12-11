@@ -17,6 +17,39 @@ install the unified root wheel.
 - the same background watermark eviction defaults as Rust callers
 - route query, lifecycle, and metrics helpers
 
+## Model Weight Snapshots
+
+Use `from mooncake.store import WeightStore, WeightSnapshotDescriptor` with
+`MOONCAKE_STORE_BACKEND=rs`. `WeightStore(store)` provides the same
+`begin_weight_snapshot`, upload/commit/abort, manifest loading, and range-load
+interfaces as the C++ backend. `store.begin_weight_snapshot(...)` also selects
+the RS executor. See the [shared snapshot API](mooncake-store.md#model-weight-snapshot-api).
+
+RS independently owns writer state, buffer registration, transaction decisions,
+and range transfers. It shares the immutable manifest, public value types,
+errors, and pure placement/planning calculations with Reshard, not the C++
+execution facade. Snapshot I/O propagates failures instead of applying the KV
+cache soft-failure policy.
+
+Snapshot payload and metadata objects carry a durable hard-pin storage policy
+and per-key group identity. Automatic eviction and non-forced removal preserve
+these objects; snapshot abort and explicit `force=True` cleanup can remove them.
+Snapshot writes do not overwrite existing objects. This is object-level snapshot
+protection, not managed revision leases or HOT/COLD/MIXED policy management.
+Upgrade clients and all storage owners together before using snapshots. Older
+Store-RS versions do not enforce the new hard-pin policy.
+
+The former RS `*_with_parallelism` methods and their helper types are removed,
+matching the C++ backend. Use the snapshot API for weight uploads and loads.
+
+The Python API exposes snapshot planning, upload, commit, and load. Snapshot
+writes use hard-pinned objects. Managed revision import, revision leases, and
+residency operations are outside this API.
+Re-export legacy weights into a snapshot before changing readers: old tensor
+objects are not automatically decoded as `StoredWeightManifest` data. Snapshot
+format exchange between backends does not provide online access to another
+backend's object namespace.
+
 ## Execution Modes
 
 The Python compatibility layer supports two execution styles.
@@ -477,7 +510,7 @@ Important notes:
 - `batch_put_from_multi_buffers`
 - `batch_get_into`
 - `batch_get_into_multi_buffers`
-- tensor-parallel `_into` reads can reconstruct full or shard targets directly into registered buffers; full batch reconstruction shares route-query results and issues combined ranged reads when possible
+- weight snapshot `plan_load()` and `load()` reconstruct target layouts into registered buffers from manifest-planned ranges
 
 ## Cache Soft-Fail Semantics
 
