@@ -194,6 +194,18 @@ class MasterServiceTestPeer {
         }
     }
 
+    // Stop reconciliation before creating durability waits.
+    void StopWeightReconciliationForTesting() {
+        {
+            std::lock_guard lock(service_.weight_reconciliation_mutex_);
+            service_.weight_reconciliation_running_ = false;
+        }
+        service_.weight_reconciliation_cv_.notify_all();
+        if (service_.weight_reconciliation_thread_.joinable()) {
+            service_.weight_reconciliation_thread_.join();
+        }
+    }
+
     void RunDfsEvictionForTesting();
 
     void ConfigureKvcsCapacityForTesting(
