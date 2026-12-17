@@ -12,9 +12,11 @@
 #include "config_helper.h"
 #include "ha/oplog/oplog_batch_config.h"
 #include "types.h"
+#include "weight_management.h"
 
 namespace mooncake {
 
+inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS = 30'000;
 inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND = 64;
 inline constexpr uint64_t DEFAULT_WEIGHT_MIGRATION_MAX_BYTES_PER_ROUND = 1ULL
                                                                          << 30;
@@ -115,6 +117,9 @@ struct MasterConfig {
     uint64_t default_kv_lease_ttl;
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -290,6 +295,9 @@ class MasterServiceSupervisorConfig {
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint32_t eviction_worker_threads = DEFAULT_EVICTION_WORKER_THREADS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -398,6 +406,8 @@ class MasterServiceSupervisorConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -621,6 +631,9 @@ class WrappedMasterServiceConfig {
     // Optional parameters (with default values)
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -732,6 +745,8 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -876,6 +891,8 @@ class WrappedMasterServiceConfig {
         // Set optional parameters (these have default values)
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -992,6 +1009,9 @@ class MasterServiceConfigBuilder {
     uint64_t default_kv_lease_ttl_ = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl_ = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl_ = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy_{};
+    uint64_t weight_migration_cooldown_ms_ =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round_ =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round_ =
@@ -1078,6 +1098,18 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_max_kv_soft_pin_ttl(uint64_t ttl) {
         max_kv_soft_pin_ttl_ = ttl;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_default_weight_storage_policy(
+        WeightStoragePolicy policy) {
+        default_weight_storage_policy_ = policy;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_weight_migration_cooldown_ms(
+        uint64_t cooldown_ms) {
+        weight_migration_cooldown_ms_ = cooldown_ms;
         return *this;
     }
 
@@ -1412,6 +1444,9 @@ class MasterServiceConfig {
     uint64_t default_kv_lease_ttl = DEFAULT_DEFAULT_KV_LEASE_TTL;
     uint64_t default_kv_soft_pin_ttl = DEFAULT_KV_SOFT_PIN_TTL_MS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    WeightStoragePolicy default_weight_storage_policy{};
+    uint64_t weight_migration_cooldown_ms =
+        DEFAULT_WEIGHT_MIGRATION_COOLDOWN_MS;
     uint64_t weight_migration_max_members_per_round =
         DEFAULT_WEIGHT_MIGRATION_MAX_MEMBERS_PER_ROUND;
     uint64_t weight_migration_max_bytes_per_round =
@@ -1514,6 +1549,8 @@ class MasterServiceConfig {
         default_kv_lease_ttl = config.default_kv_lease_ttl;
         default_kv_soft_pin_ttl = config.default_kv_soft_pin_ttl;
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
+        default_weight_storage_policy = config.default_weight_storage_policy;
+        weight_migration_cooldown_ms = config.weight_migration_cooldown_ms;
         weight_migration_max_members_per_round =
             config.weight_migration_max_members_per_round;
         weight_migration_max_bytes_per_round =
@@ -1642,6 +1679,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;
+    config.default_weight_storage_policy = default_weight_storage_policy_;
+    config.weight_migration_cooldown_ms = weight_migration_cooldown_ms_;
     config.weight_migration_max_members_per_round =
         weight_migration_max_members_per_round_;
     config.weight_migration_max_bytes_per_round =
