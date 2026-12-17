@@ -564,7 +564,13 @@ WeightStoreManager::AcquireWeightRevisionLease(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
-    auto normalized = request;
+    auto mutation = weight_metadata_.PrepareAcquireLease(request, now_ms);
+    if (!mutation) {
+        return tl::make_unexpected(mutation.error());
+    }
+    if (mutation->no_op) {
+        return PersistAndPublishWeightLeaseMutation(*mutation);
+    }
     auto current = weight_metadata_.Get(request.identity, now_ms);
     if (!weight_metadata_.IsWeightRevisionMutationFenced(request.identity) &&
         current &&
@@ -587,13 +593,9 @@ WeightStoreManager::AcquireWeightRevisionLease(
             if (!started) {
                 return tl::make_unexpected(started.error());
             }
-            normalized.expected_metadata_generation =
+            mutation->next->fenced_metadata_generation =
                 started->fenced_metadata_generation;
         }
-    }
-    auto mutation = weight_metadata_.PrepareAcquireLease(normalized, now_ms);
-    if (!mutation) {
-        return tl::make_unexpected(mutation.error());
     }
     return PersistAndPublishWeightLeaseMutation(*mutation);
 }
