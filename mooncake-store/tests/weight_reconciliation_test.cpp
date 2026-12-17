@@ -1420,6 +1420,33 @@ TEST_F(WeightReconciliationTest,
     EXPECT_EQ(0, operation->processed_units);
 }
 
+TEST_F(WeightReconciliationTest, AutoPressureAdvancesPastManualRevision) {
+    MasterServiceConfig config;
+    config.eviction_high_watermark_ratio = 0.0;
+    MasterService service(config);
+    MasterServiceTestPeer peer(service);
+    peer.StopWeightReconciliationForTesting();
+    const auto context = PrepareSimpleSegment(service);
+    const auto manual = PublishReady(service, context.client_id, "a-manual");
+    const auto automatic = PublishReady(
+        service, context.client_id, "b-auto",
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::AUTO});
+    ASSERT_LE(manual.last_accessed_at_ms, automatic.last_accessed_at_ms);
+    const auto now =
+        automatic.updated_at_ms + config.weight_migration_cooldown_ms;
+    for (int round = 0; round < 2; ++round) {
+        EXPECT_EQ(1, peer.RunWeightReconciliationForTesting(now + round, 1));
+    }
+    auto view = service.GetWeightRevision({.identity = automatic.identity});
+    ASSERT_TRUE(view);
+    ASSERT_TRUE(view->metadata.operation_id);
+    auto operation = service.QueryWeightOperation(
+        {.operation_id = *view->metadata.operation_id});
+    ASSERT_TRUE(operation);
+    EXPECT_EQ(WeightResidencyState::COLD, operation->target_residency);
+}
+
 TEST_F(WeightReconciliationTest, AutoPressureSkipsActiveRevisionLease) {
     MasterServiceConfig config;
     config.eviction_high_watermark_ratio = 0.0;

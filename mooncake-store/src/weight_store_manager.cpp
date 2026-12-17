@@ -1634,10 +1634,9 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
                       WeightAutoMigrationCandidateLess);
         }
         const size_t revision_count = snapshot.metadata.size();
-        const size_t start =
-            revision_count == 0 ? 0
-            : memory_pressure   ? 0
-                              : weight_reconciliation_offset_ % revision_count;
+        auto& offset = memory_pressure ? pressure_reconciliation_offset_
+                                       : weight_reconciliation_offset_;
+        const size_t start = revision_count == 0 ? 0 : offset % revision_count;
         size_t examined = 0;
         for (;
              examined < revision_count && actions < limit && remaining_work > 0;
@@ -1744,8 +1743,8 @@ size_t WeightStoreManager::ReconcileWeightMetadataStoreOnce(uint64_t now_ms,
                     .inc_weight_reconciliation_failures();
             }
         }
-        if (!memory_pressure && examined != 0) {
-            weight_reconciliation_offset_ = (start + examined) % revision_count;
+        if (examined != 0) {
+            offset = (start + examined) % revision_count;
         }
     };
 
