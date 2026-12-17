@@ -2176,6 +2176,20 @@ TEST_F(WeightGroupLifecycleTest,
     ASSERT_TRUE(unchanged.has_value());
     EXPECT_FALSE(unchanged->metadata.operation_id.has_value());
 
+    auto invalid = service.AcquireWeightRevisionLease({
+        .identity = cold->identity,
+        .expected_metadata_generation = cold->metadata_generation,
+        .holder = "reader",
+        .ttl_ms = 0,
+    });
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(WeightManagementError::INVALID_ARGUMENT, invalid.error());
+    unchanged = service.GetWeightRevision({.identity = cold->identity});
+    ASSERT_TRUE(unchanged);
+    EXPECT_EQ(cold->metadata_generation,
+              unchanged->metadata.metadata_generation);
+    EXPECT_FALSE(unchanged->metadata.operation_id.has_value());
+
     auto lease =
         service.AcquireWeightRevisionLease(AcquireWeightRevisionLeaseRequest{
             .identity = cold->identity,
