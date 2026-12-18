@@ -79,6 +79,27 @@ def test_manifest_exchange_loads_cross_tp(writer_backend):
             assert bytes(fragment.owner) == expected
 
 
+def test_snapshot_writer_does_not_require_revision_management():
+    from model_weight_store.test_snapshot_writer import (
+        _SnapshotAdapter,
+        _snapshot_descriptor,
+    )
+    from mooncake.store.rs.weight import begin_weight_snapshot
+
+    raw, weights = helpers.make_weight_store()
+    source = helpers.source_manifests(dp=1, tp=2)
+    writer = begin_weight_snapshot(
+        raw, _snapshot_descriptor(source), _SnapshotAdapter(source)
+    )
+    for binding in source.bindings:
+        writer.write_tensor(
+            source.placement.tensors[0].tensor_id,
+            binding.fragments[0].placement_fragment_id,
+        )
+    manifest = writer.commit()
+    assert weights.load_manifest(writer.plan.manifest.manifest_key) == manifest
+
+
 def test_same_snapshot_plan_can_retry_upload_and_commit():
     raw, weights = helpers.make_weight_store()
     source = helpers.source_manifests(dp=1, tp=2)
@@ -118,26 +139,17 @@ def rs_executor(monkeypatch):
     # Import the executor without requiring an installed native wheel.
     import mooncake
 
+    from model_weight_store.conftest import NativeMappingEntryDouble
+
     facade = types.ModuleType("mooncake.store")
+    facade.WeightAffinityMappingEntry = NativeMappingEntryDouble
     facade.__path__ = [str(ROOT / "python" / "mooncake" / "store")]
     monkeypatch.setitem(sys.modules, "mooncake.store", facade)
     monkeypatch.setattr(mooncake, "store", facade, raising=False)
     from mooncake.store.rs.weight.store import WeightStore
 
-    class GuardedWeightStore(WeightStore):
-        def upload(self, plan, source_placement, source_binding, **kwargs):
-            kwargs.setdefault(
-                "source_allocation_guards",
-                helpers.allocation_guards_for_bindings((source_binding,)),
-            )
-            return super().upload(plan, source_placement, source_binding, **kwargs)
-
-        def load(self, plan, target_placement, target_binding, **kwargs):
-            kwargs.setdefault(
-                "target_allocation_guards",
-                helpers.allocation_guards_for_bindings((target_binding,)),
-            )
-            return super().load(plan, target_placement, target_binding, **kwargs)
+    class GuardedWeightStore(CPP_GUARDED_WEIGHT_STORE, WeightStore):
+        pass
 
     monkeypatch.setattr(helpers, "GuardedWeightStore", GuardedWeightStore)
 

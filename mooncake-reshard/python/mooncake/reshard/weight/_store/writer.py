@@ -13,7 +13,7 @@ from ..management import (
     WeightRevisionIdentity,
     WeightStoragePolicy,
 )
-from .contracts import UploadReceipt
+from .contracts import UploadReceipt, WeightUploadPlan
 from .errors import WeightStoreError
 from .snapshot import (
     WeightSnapshotAdapter,
@@ -34,21 +34,19 @@ class WeightStoreWriter:
         weight_store: WeightStore,
         snapshot: WeightSnapshotDescriptor,
         adapter: WeightSnapshotAdapter,
-        *,
-        tenant_id: str = "default",
-        policy: Optional[WeightStoragePolicy] = None,
     ) -> None:
         self._initialize(
             weight_store,
             snapshot,
             adapter,
-            tenant_id=tenant_id,
-            policy=policy,
+            tenant_id="default",
+            policy=None,
             upsert=None,
+            snapshot_only=True,
         )
 
     @classmethod
-    def _for_upsert(
+    def _for_revision(
         cls,
         weight_store: WeightStore,
         snapshot: WeightSnapshotDescriptor,
@@ -56,7 +54,7 @@ class WeightStoreWriter:
         *,
         tenant_id: str,
         policy: Optional[WeightStoragePolicy],
-        upsert: WeightUpsertContext,
+        upsert: Optional[WeightUpsertContext] = None,
     ) -> WeightStoreWriter:
         writer = cls.__new__(cls)
         writer._initialize(
@@ -78,6 +76,7 @@ class WeightStoreWriter:
         tenant_id: str,
         policy: Optional[WeightStoragePolicy],
         upsert: Optional[WeightUpsertContext],
+        snapshot_only: bool = False,
     ) -> None:
         self._weight_store = weight_store
         self.snapshot = snapshot
@@ -87,7 +86,11 @@ class WeightStoreWriter:
         self._bindings = tuple(self._source.bindings)
         self._validate_source_identity()
         self._upsert = upsert
-        if upsert is None:
+        if snapshot_only:
+            self._plan = weight_store.plan_upload(
+                self._placement, self._bindings, namespace=snapshot.namespace
+            )
+        elif upsert is None:
             self._plan = weight_store._begin_weight_put(
                 self._placement,
                 self._bindings,
@@ -199,6 +202,12 @@ class WeightStoreWriter:
             self._abort_after_failure(error)
             raise
         return tuple(flushed)
+
+    write_tensor = weight_put_tensor
+
+    @property
+    def plan(self) -> WeightUploadPlan:
+        return self._plan
 
     def commit(self) -> StoredWeightManifest:
         """Publish the manifest only after every selected fragment is written."""

@@ -325,7 +325,7 @@ class WeightStore:
     ) -> WeightStoreWriter:
         """Create a writer for one immutable weight revision."""
 
-        return WeightStoreWriter(
+        return WeightStoreWriter._for_revision(
             self,
             snapshot,
             adapter,
@@ -355,7 +355,7 @@ class WeightStore:
             tenant_id=tenant_id,
             request_id=request_id,
         )
-        return WeightStoreWriter._for_upsert(
+        return WeightStoreWriter._for_revision(
             self,
             snapshot,
             adapter,
@@ -778,6 +778,24 @@ class WeightStore:
             raise WeightStoreError("weight manifest identity mismatch")
         if manifest.manifest_digest != metadata.manifest.manifest_sha256:
             raise WeightStoreError("weight manifest digest mismatch")
+
+    # The public snapshot API shares the managed writer's payload operations.
+    plan_upload = _weight_put_plan
+    upload = _weight_put_payload
+    abort_upload = _weight_put_abort
+    finalize_upload_transaction = _weight_put_finalize
+    commit_upload = _weight_put_commit
+    load_manifest = _weight_get_manifest
+    plan_load = _weight_get_plan
+    load = _weight_get_payload
+    register_weight_buffers = _register_weight_buffers
+    pending_registration_ids = _pending_registration_ids
+    drain_pending_registration = _drain_pending_registration
+
+    def begin_weight_snapshot(
+        self, snapshot: WeightSnapshotDescriptor, adapter: WeightSnapshotAdapter
+    ) -> WeightStoreWriter:
+        return WeightStoreWriter(self, snapshot, adapter)
 
 
 __all__ = ["WeightStore", "WeightStoreError"]

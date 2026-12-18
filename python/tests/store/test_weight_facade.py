@@ -19,7 +19,11 @@ native = types.ModuleType(native_name)
 for name in ('MooncakeDistributedStore', 'MooncakeHostMemAllocator', 'BufferPool'):
     setattr(native, name, type(name, (), {{}}))
 sys.modules[native_name] = native
-from mooncake.store import WeightStore, WeightSnapshotDescriptor, WeightStoreError
+from mooncake.store import (
+    WeightStore, WeightSnapshotDescriptor, WeightStoreError, WeightSnapshotAdapter,
+    WeightStoreWriter, StoreRegistrationLease, WeightUploadPlan, WeightLoadPlan,
+    UploadOperation, UploadReceipt, plan_weight_upload, begin_weight_snapshot,
+)
 assert WeightStore.__module__ == {("mooncake.reshard.weight._store.store" if backend == "cpp" else "mooncake.store.rs.weight.store")!r}
 from mooncake.reshard.weight.store import WeightSnapshotDescriptor as Descriptor
 from mooncake.reshard.weight.store import WeightStoreError as Error

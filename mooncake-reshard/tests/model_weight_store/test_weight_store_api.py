@@ -4,7 +4,21 @@ from mooncake.reshard.weight.store import WeightStore
 
 
 def test_managed_weight_store_uses_store_aligned_api_names() -> None:
-    public_methods = {
+    snapshot_methods = {
+        "begin_weight_snapshot",
+        "plan_upload",
+        "upload",
+        "abort_upload",
+        "finalize_upload_transaction",
+        "commit_upload",
+        "load_manifest",
+        "plan_load",
+        "load",
+        "register_weight_buffers",
+        "pending_registration_ids",
+        "drain_pending_registration",
+    }
+    managed_methods = {
         "weight_put",
         "weight_get",
         "weight_is_exist",
@@ -24,4 +38,4 @@ def test_managed_weight_store_uses_store_aligned_api_names() -> None:
         if not name.startswith("_") and callable(getattr(WeightStore, name))
     }
 
-    assert actual_methods == public_methods
+    assert actual_methods == managed_methods | snapshot_methods

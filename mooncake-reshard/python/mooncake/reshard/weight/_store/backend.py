@@ -455,6 +455,11 @@ class StoreBackend:
         )
         return self._range_results(result)
 
+    get = weight_get_object
+    remove = weight_remove_object
+    is_exist = weight_is_exist_object
+    batch_is_exist = weight_batch_is_exist
+
     def _status(self, method_name: str, *args: object, **kwargs: object) -> int:
         result = self._call(method_name, *args, **kwargs)
         if type(result) is not int:
