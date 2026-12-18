@@ -18,12 +18,13 @@ RangeResults: TypeAlias = tuple[tuple[tuple[int, ...], ...], ...]
 RangedReadSnapshot: TypeAlias = object
 
 
-@dataclass(frozen=True)
+@dataclass
 class _SnapshotWriteConfig:
     group_ids: list[str]
     data_type: str
     with_hard_pin: bool = True
     replica_num: int = 1
+    residency_affinity_ids: Optional[list[str]] = None
 
 
 def default_config_factory(
@@ -115,6 +116,11 @@ class StoreBackend(SharedStoreBackend):
             **kwargs,
         )
         return self._range_results(result)
+
+    weight_put_object = put
+    weight_is_exist_object = is_exist
+    weight_batch_put_from = batch_put_from
+    weight_get_into_ranges = get_into_ranges
 
     def _call(self, method_name: str, *args: object, **kwargs: object) -> object:
         native_invoke = getattr(self._raw, "_invoke", None)

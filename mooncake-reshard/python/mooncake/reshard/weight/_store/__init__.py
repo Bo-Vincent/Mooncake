@@ -15,7 +15,8 @@ from .snapshot import (
 from .writer import (
     WeightStoreWriter,
 )
-from .upload import WeightUploadService
+from .entrypoint import begin_weight_snapshot
+from .upload import WeightUploadService, _build_weight_put_plan as plan_weight_upload
 
 __all__ = [
     "PayloadStoreOperations",
@@ -27,8 +28,10 @@ __all__ = [
     "WeightSnapshotAdapter",
     "WeightSnapshotDescriptor",
     "WeightStoreWriter",
+    "begin_weight_snapshot",
     "StoreRegistrationLease",
     "WeightUploadService",
     "WeightUploadTransaction",
     "WeightUploadPlan",
+    "plan_weight_upload",
 ]
