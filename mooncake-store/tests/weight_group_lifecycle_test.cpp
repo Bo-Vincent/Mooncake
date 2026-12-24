@@ -43,7 +43,8 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
                 .mixed_hot_ratio = 0.5,
                 .migration_mode = WeightMigrationMode::MANUAL,
             },
-        WeightRevisionIdentity identity = Identity()) {
+        WeightRevisionIdentity identity = Identity(),
+        std::optional<WeightRevisionMetadata> importing = std::nullopt) {
         uint64_t logical_bytes = 0;
         std::vector<std::string> payload_keys;
         std::set<std::string> affinity_ids;
@@ -55,21 +56,27 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
             affinity_mapping.push_back(
                 {payload.key, payload.size, payload.affinity_id});
         }
-        auto importing = service.BeginWeightImport(BeginWeightImportRequest{
-            .identity = identity,
-            .payload_group_id = {},
-            .expected_payload_count = payloads.size(),
-            .expected_logical_bytes = logical_bytes,
-            .policy = policy,
-            .affinity_summary =
-                WeightAffinitySummary{
-                    .affinity_count = affinity_ids.size(),
-                    .affinity_digest =
-                        ComputeWeightAffinityMappingSha256(affinity_mapping),
-                },
-            .payload_layout = affinity_mapping,
-        });
-        EXPECT_TRUE(importing.has_value());
+        if (!importing) {
+            const auto begun =
+                service.BeginWeightImport(BeginWeightImportRequest{
+                    .identity = identity,
+                    .payload_group_id = {},
+                    .expected_payload_count = payloads.size(),
+                    .expected_logical_bytes = logical_bytes,
+                    .policy = policy,
+                    .affinity_summary =
+                        WeightAffinitySummary{
+                            .affinity_count = affinity_ids.size(),
+                            .affinity_digest =
+                                ComputeWeightAffinityMappingSha256(
+                                    affinity_mapping),
+                        },
+                    .payload_layout = affinity_mapping,
+                });
+            EXPECT_TRUE(begun);
+            if (!begun) return {};
+            importing = *begun;
+        }
         for (const auto& payload : payloads) {
             ReplicateConfig config;
             config.replica_num = 1;
@@ -106,6 +113,7 @@ class WeightGroupLifecycleTest : public MasterServiceTest {
                 },
         });
         EXPECT_TRUE(ready.has_value());
+        if (!ready) return {};
         return *ready;
     }
 
@@ -299,7 +307,7 @@ TEST_F(WeightGroupLifecycleTest, TwoRetiringLineagesShareBoundedProgress) {
         auto target = identity;
         ++target.weight_generation;
         const std::string request_id = std::string(revision) + "-upsert";
-        ASSERT_TRUE(service.BeginWeightUpsert({
+        const auto importing = service.BeginWeightUpsert({
             .request_id = request_id,
             .mode = WeightUpsertMode::PUT_FIRST,
             .base_identity = base.identity,
@@ -317,11 +325,12 @@ TEST_F(WeightGroupLifecycleTest, TwoRetiringLineagesShareBoundedProgress) {
                             "a"}})},
                  .payload_layout = {{std::string(revision) + "-replacement",
                                      1024, "a"}}},
-        }));
+        });
+        ASSERT_TRUE(importing);
         const auto ready_target = PublishReadyWithPayloads(
             service, context.client_id,
             {{std::string(revision) + "-replacement", 1024, "a"}}, policy,
-            target);
+            target, *importing);
         const auto committed = service.CommitWeightUpsert({
             .request_id = request_id,
             .base_identity = base.identity,
@@ -385,7 +394,7 @@ TEST_F(WeightGroupLifecycleTest,
     ASSERT_TRUE(hold);
     auto target = identity;
     ++target.weight_generation;
-    ASSERT_TRUE(service.BeginWeightUpsert({
+    const auto importing = service.BeginWeightUpsert({
         .request_id = "lease-traffic-retirement",
         .mode = WeightUpsertMode::PUT_FIRST,
         .base_identity = identity,
@@ -400,10 +409,11 @@ TEST_F(WeightGroupLifecycleTest,
                         .affinity_digest = ComputeWeightAffinityMappingSha256(
                             {{"lease-traffic-target", 1024, "a"}})},
                    .payload_layout = {{"lease-traffic-target", 1024, "a"}}},
-    }));
+    });
+    ASSERT_TRUE(importing);
     PublishReadyWithPayloads(service, context.client_id,
                              {{"lease-traffic-target", 1024, "a"}}, policy,
-                             target);
+                             target, *importing);
     const auto committed = service.CommitWeightUpsert({
         .request_id = "lease-traffic-retirement",
         .base_identity = identity,
@@ -492,7 +502,7 @@ TEST_F(WeightGroupLifecycleTest, BlockedRetirementDoesNotStarveOtherLineages) {
     for (const auto& base : {first, second}) {
         auto target = base.identity;
         ++target.weight_generation;
-        const auto begun = service.BeginWeightUpsert({
+        const BeginWeightUpsertRequest request{
             .request_id = base.identity.resource_id,
             .mode = WeightUpsertMode::DELETE_FIRST,
             .base_identity = base.identity,
@@ -505,7 +515,8 @@ TEST_F(WeightGroupLifecycleTest, BlockedRetirementDoesNotStarveOtherLineages) {
                        .affinity_summary = {.affinity_count = 1,
                                             .affinity_digest =
                                                 std::string(64, 'c')}},
-        });
+        };
+        const auto begun = service.BeginWeightUpsert(request);
         ASSERT_FALSE(begun);
         EXPECT_EQ(WeightManagementError::BUSY, begun.error());
         const auto lineage = service.GetWeightLineage({
@@ -520,6 +531,21 @@ TEST_F(WeightGroupLifecycleTest, BlockedRetirementDoesNotStarveOtherLineages) {
         ASSERT_TRUE(deleting);
         ASSERT_EQ(WeightAvailabilityState::DELETING,
                   deleting->metadata.availability);
+        auto competing = request;
+        competing.request_id = "competing-upsert";
+        const auto blocked = service.BeginWeightUpsert(competing);
+        ASSERT_FALSE(blocked);
+        EXPECT_EQ(WeightManagementError::BUSY, blocked.error());
+        const auto direct = service.BeginWeightImport(request.import);
+        EXPECT_FALSE(direct);
+        if (!direct) EXPECT_EQ(WeightManagementError::BUSY, direct.error());
+        const auto aborted = service.AbortWeightUpsert({
+            .request_id = request.request_id,
+            .base_identity = base.identity,
+            .target_identity = target,
+        });
+        ASSERT_FALSE(aborted);
+        EXPECT_EQ(WeightManagementError::CONFLICT, aborted.error());
     }
     ASSERT_TRUE(service.CopyRevoke(source.client_id, "progressing-payload",
                                    TenantId::Default()));
@@ -864,7 +890,7 @@ TEST_F(WeightGroupLifecycleTest, RetirementSharesDeletionMemberBudget) {
     ASSERT_TRUE(lease);
     auto target = base.identity;
     ++target.weight_generation;
-    ASSERT_TRUE(service.BeginWeightUpsert({
+    const auto replacement = service.BeginWeightUpsert({
         .request_id = "bounded-retirement",
         .mode = WeightUpsertMode::PUT_FIRST,
         .base_identity = base.identity,
@@ -882,12 +908,13 @@ TEST_F(WeightGroupLifecycleTest, RetirementSharesDeletionMemberBudget) {
                         .affinity_digest = ComputeWeightAffinityMappingSha256(
                             {{"replacement", 1024, "replacement"}})},
                    .payload_layout = {{"replacement", 1024, "replacement"}}},
-    }));
-    PublishReadyWithPayloads(service, context.client_id,
-                             {{"replacement", 1024, "replacement"}},
-                             {.preferred_residency = WeightResidencyState::HOT,
-                              .migration_mode = WeightMigrationMode::MANUAL},
-                             target);
+    });
+    ASSERT_TRUE(replacement);
+    PublishReadyWithPayloads(
+        service, context.client_id, {{"replacement", 1024, "replacement"}},
+        WeightStoragePolicy{.preferred_residency = WeightResidencyState::HOT,
+                            .migration_mode = WeightMigrationMode::MANUAL},
+        target, *replacement);
     const auto committed = service.CommitWeightUpsert({
         .request_id = "bounded-retirement",
         .base_identity = base.identity,
@@ -966,6 +993,7 @@ TEST_F(WeightGroupLifecycleTest, RetirementSharesDeletionMemberBudget) {
 
 TEST_F(WeightGroupLifecycleTest, NewLineageClaimRevalidatesCurrentBase) {
     MasterService service;
+    MasterServiceTestPeer(service).StopWeightReconciliationForTesting();
     const auto context = PrepareSimpleSegment(service);
     auto base = PublishReady(service, context.client_id);
     auto retirement_lease =
@@ -1039,6 +1067,12 @@ TEST_F(WeightGroupLifecycleTest, NewLineageClaimRevalidatesCurrentBase) {
             },
     });
     ASSERT_TRUE(target.has_value());
+    const auto pending = service.StartWeightResidencyOperation({
+        .identity = base.identity,
+        .expected_metadata_generation = base.metadata_generation,
+        .target_residency = WeightResidencyState::HOT,
+    });
+    ASSERT_TRUE(pending);
     auto committed = service.CommitWeightUpsert(CommitWeightUpsertRequest{
         .request_id = "replace-7-with-8",
         .base_identity = base.identity,
@@ -1083,6 +1117,12 @@ TEST_F(WeightGroupLifecycleTest, NewLineageClaimRevalidatesCurrentBase) {
     ASSERT_TRUE(committed->latest_claim.has_value());
     EXPECT_EQ(WeightUpsertPhase::COMPLETED, committed->latest_claim->phase);
 
+    const auto operation = service.QueryWeightOperation({
+        .operation_id = pending->operation_id,
+    });
+    ASSERT_TRUE(operation);
+    EXPECT_EQ("cancelled", operation->message);
+
     auto successor = target_identity;
     successor.weight_generation = 9;
     auto next_request = BeginWeightUpsertRequest{
@@ -1109,6 +1149,11 @@ TEST_F(WeightGroupLifecycleTest, NewLineageClaimRevalidatesCurrentBase) {
                     },
             },
     };
+    auto older = next_request.import;
+    older.identity.weight_generation = base.identity.weight_generation - 1;
+    const auto direct = service.BeginWeightImport(older);
+    ASSERT_FALSE(direct);
+    EXPECT_EQ(WeightManagementError::STALE_GENERATION, direct.error());
     auto stale = service.BeginWeightUpsert(next_request);
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(WeightManagementError::STALE_GENERATION, stale.error());
@@ -1292,7 +1337,7 @@ TEST_F(WeightGroupLifecycleTest,
         auto base = PublishReady(service, context.client_id);
         auto target_identity = base.identity;
         target_identity.weight_generation = 8;
-        auto target = service.BeginWeightUpsert(BeginWeightUpsertRequest{
+        const BeginWeightUpsertRequest request{
             .request_id = "interrupted-abort",
             .mode = WeightUpsertMode::PUT_FIRST,
             .base_identity = base.identity,
@@ -1315,7 +1360,8 @@ TEST_F(WeightGroupLifecycleTest,
                             .affinity_digest = std::string(64, 'd'),
                         },
                 },
-        });
+        };
+        const auto target = service.BeginWeightUpsert(request);
         ASSERT_TRUE(target.has_value());
         auto deleting = service.AbortWeightImport(AbortWeightImportRequest{
             .identity = target_identity,
@@ -1345,6 +1391,20 @@ TEST_F(WeightGroupLifecycleTest,
         ASSERT_TRUE(lineage.has_value());
         ASSERT_TRUE(lineage->latest_claim.has_value());
         EXPECT_EQ(WeightUpsertPhase::ABORTED, lineage->latest_claim->phase);
+
+        auto& manager = MasterServiceTestPeer::WeightManager(service);
+        auto snapshot = manager.ExportSnapshot();
+        std::erase_if(snapshot.metadata, [&](const auto& metadata) {
+            return metadata.identity == target_identity;
+        });
+        ASSERT_TRUE(manager.RestoreSnapshot(snapshot));
+        const auto retry = service.BeginWeightUpsert(request);
+        ASSERT_FALSE(retry);
+        EXPECT_EQ(WeightManagementError::CONFLICT, retry.error());
+        const auto missing =
+            service.GetWeightRevision({.identity = target_identity});
+        ASSERT_FALSE(missing);
+        EXPECT_EQ(WeightManagementError::NOT_FOUND, missing.error());
     }
 }
 
@@ -1603,7 +1663,8 @@ TEST_F(WeightGroupLifecycleTest, UpsertImportsReceiveInactivityTracking) {
             const auto base = PublishReady(service, context.client_id);
             auto target = base.identity;
             ++target.weight_generation;
-            const auto importing = service.BeginWeightUpsert({
+            MasterServiceTestPeer(service).StopWeightReconciliationForTesting();
+            const BeginWeightUpsertRequest request{
                 .request_id = "tracked-upsert",
                 .mode = mode,
                 .base_identity = base.identity,
@@ -1616,7 +1677,8 @@ TEST_F(WeightGroupLifecycleTest, UpsertImportsReceiveInactivityTracking) {
                            .affinity_summary = {.affinity_count = 1,
                                                 .affinity_digest =
                                                     std::string(64, 'c')}},
-            });
+            };
+            const auto importing = service.BeginWeightUpsert(request);
             ASSERT_TRUE(importing);
             auto& manager = MasterServiceTestPeer::WeightManager(service);
             if (recreate_target) {
@@ -1647,6 +1709,13 @@ TEST_F(WeightGroupLifecycleTest, UpsertImportsReceiveInactivityTracking) {
                 service.ReconcileWeightRevision({.identity = target});
             ASSERT_TRUE(deleted);
             EXPECT_EQ(WeightAvailabilityState::DELETED, deleted->availability);
+            manager.ReconcileWeightMetadataStoreOnce(
+                importing->updated_at_ms + 600'001, 64);
+            const auto settled =
+                service.GetWeightRevision({.identity = target});
+            ASSERT_TRUE(settled);
+            EXPECT_EQ(WeightAvailabilityState::DELETED,
+                      settled->metadata.availability);
             ReplicateConfig late_write;
             late_write.replica_num = 1;
             late_write.with_hard_pin = true;
@@ -1661,6 +1730,20 @@ TEST_F(WeightGroupLifecycleTest, UpsertImportsReceiveInactivityTracking) {
             ASSERT_FALSE(rejected);
             EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
                       rejected.error());
+            if (mode == WeightUpsertMode::DELETE_FIRST) {
+                const auto retry = service.BeginWeightUpsert(request);
+                ASSERT_TRUE(retry);
+                EXPECT_EQ(WeightAvailabilityState::IMPORTING,
+                          retry->availability);
+                ASSERT_TRUE(service.AbortWeightUpsert({
+                    .request_id = request.request_id,
+                    .base_identity = base.identity,
+                    .target_identity = target,
+                }));
+                const auto busy = service.BeginWeightUpsert(request);
+                ASSERT_FALSE(busy);
+                EXPECT_EQ(WeightManagementError::BUSY, busy.error());
+            }
         }
     }
 }
