@@ -186,6 +186,9 @@ class _PendingPlan(TransferPlan):
             other._full() if isinstance(other, _PendingPlan) else other
         )
 
+    def __hash__(self) -> int:
+        return hash(self._full())
+
     def __reduce_ex__(self, protocol: SupportsIndex):
         return restore_round, (self._round,)
 
