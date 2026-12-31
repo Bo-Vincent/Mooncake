@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Sequence, Union
+from functools import partial
+from typing import TYPE_CHECKING, Sequence, Union
 
 from ...contracts import (
     ParticipantId,
@@ -24,7 +25,14 @@ from ..storage_manifest import (
     StoredWeightManifest,
     validate_weight_manifest_snapshot,
 )
-from .bound_contracts import ExecutorTransferPlan, RuntimeFragmentSnapshot, TransferPlan
+from .bound_contracts import (
+    ExecutorTransferPlan,
+    RuntimeFragmentSnapshot,
+    TransferPlan,
+    ExecutorLocalPlan,
+    _Allocations,
+    _check_allocation_overlap,
+)
 from .bound_validation import _validate_target_physical_ranges
 from .contracts import (
     BoundWeightFragment,
@@ -37,6 +45,10 @@ from .contracts import (
 from .core import _collect_placements
 from .attestation import RuntimeBindingAttestation
 from .validation import _validate_logical_target_coverage
+
+
+if TYPE_CHECKING:
+    from .executor_template import ExecutorTemplate
 
 
 _BindingAttestations = dict[
@@ -491,8 +503,40 @@ def bind_logical_transfer_plan(
     )
 
 
+def bind_executor_template(
+    template: ExecutorTemplate,
+    sources: Sequence[WeightRuntimeBindingManifest],
+    targets: Sequence[WeightRuntimeBindingManifest],
+) -> TransferPlan:
+    """Bind only the selected operations, retaining global runtime checks."""
+    from .executor_template import ExecutorTemplate
+
+    if not isinstance(template, ExecutorTemplate) or template.side not in (
+        "source",
+        "target",
+    ):
+        raise ValueError("invalid executor template")
+    return _bind_runtime(template, targets, sources, None, lightweight=True)
+
+
+def _global_allocations(
+    bindings: Sequence[WeightRuntimeBindingManifest],
+    participants: frozenset[ParticipantId],
+) -> _Allocations:
+    if frozenset(binding.participant_id for binding in bindings) != participants:
+        raise ValueError("executor round differs from global binding participants")
+    allocations: _Allocations = {}
+    for binding in bindings:
+        for fragment in binding.fragments:
+            key = (binding.instance_id, fragment.worker_id, fragment.device)
+            allocations.setdefault(key, set()).add(
+                (fragment.storage_address, fragment.storage_nbytes)
+            )
+    return allocations
+
+
 def _bind_runtime(
-    logical_plan: LogicalTransferPlan,
+    logical_plan: LogicalTransferPlan | ExecutorTemplate,
     target_bindings: Sequence[WeightRuntimeBindingManifest],
     source_bindings: Sequence[WeightRuntimeBindingManifest],
     authoritative_source_manifest: StoredWeightManifest | None,
@@ -519,6 +563,11 @@ def _bind_runtime(
         "source",
         source_required,
     )
+    if not isinstance(logical_plan, LogicalTransferPlan):
+        _check_allocation_overlap(
+            _global_allocations(source_bindings, logical_plan.source_participants),
+            _global_allocations(target_bindings, logical_plan.target_participants),
+        )
     target_attestations: _BindingAttestations = {}
     source_attestations: _BindingAttestations = {}
     runtime_targets = _bound_fragments_by_placement_fragment_id(
@@ -601,7 +650,12 @@ def _bind_runtime(
             raise ValueError("source runtime bindings require a source placement")
         source_placements = (source_placement,)
 
-    plan = TransferPlan(
+    build = (
+        TransferPlan
+        if isinstance(logical_plan, LogicalTransferPlan)
+        else partial(ExecutorLocalPlan, template=logical_plan)
+    )
+    plan = build(
         resource_id=logical_plan.resource_id,
         revision=logical_plan.revision,
         weight_generation=logical_plan.target_placement.weight_generation,
@@ -635,7 +689,7 @@ def _bind_runtime(
             attestations=target_attestations,
         ),
     )
-    if lightweight:
+    if lightweight and isinstance(logical_plan, LogicalTransferPlan):
         from .template_wire import attach_template
 
         attach_template(

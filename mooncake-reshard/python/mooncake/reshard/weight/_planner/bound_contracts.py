@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar, Optional, SupportsIndex, cast
+from typing import TYPE_CHECKING, ClassVar, NoReturn, Optional, SupportsIndex, cast
 
 from ..._typing import TypeAlias
 from ...contracts import (
@@ -40,6 +40,9 @@ from .contracts import (
     _OperationViews,
 )
 from .fragments import BoundWeightFragment
+
+if TYPE_CHECKING:
+    from .executor_template import ExecutorTemplate
 
 
 @dataclass(frozen=True)
@@ -186,6 +189,9 @@ def _validate_executable_operation(value: object) -> None:
     operation.validate_bounds()
 
 
+_Allocations: TypeAlias = dict[tuple[RuntimeInstanceId, str, str], set[tuple[int, int]]]
+
+
 def _validate_source_target_allocations_do_not_overlap(
     operations: tuple[ExecutableTransferOperation, ...],
 ) -> None:
@@ -225,6 +231,12 @@ def _validate_source_target_allocations_do_not_overlap(
                 )
             )
 
+    _check_allocation_overlap(source_allocations, target_allocations)
+
+
+def _check_allocation_overlap(
+    source_allocations: _Allocations, target_allocations: _Allocations
+) -> None:
     for address_space in sorted(set(source_allocations) & set(target_allocations)):
         sources = sorted(source_allocations[address_space])
         targets = sorted(target_allocations[address_space])
@@ -652,6 +664,16 @@ class TransferPlan:
         for name, value in state.items():
             object.__setattr__(self, name, value)
         self.__post_init__()
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExecutorLocalPlan(TransferPlan):
+    """A validated projection for a single execute call, never a global plan."""
+
+    template: ExecutorTemplate = field(repr=False, compare=False)
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        raise TypeError("executor-local plans cannot be redistributed")
 
 
 __all__ = [

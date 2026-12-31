@@ -14,7 +14,7 @@ from ...geometry import regions_exactly_cover
 from ..manifest import PlacementFragment
 from ..storage_manifest import StoredFragmentSnapshot
 from .attestation import RuntimeBindingAttestation
-from .bound_contracts import TransferPlan
+from .bound_contracts import TransferPlan, ExecutorLocalPlan
 from .contracts import ExecutableTransferOperation
 from .fragments import BoundWeightFragment
 
@@ -114,12 +114,50 @@ def _validate_bound_target_coverage(plan: TransferPlan) -> None:
     if selected_participants != operation_participants:
         raise ValueError("bound target executors differ from planned operations")
 
+    if isinstance(plan, ExecutorLocalPlan):
+        _validate_executor_projection(plan)
+        if plan.template.side == "source":
+            # Other sources supply the remaining slices of these targets.
+            return
+
     for fragment_id, target in selected_fragments.items():
         operations = operations_by_fragment.get(fragment_id, ())
         if not regions_exactly_cover(target, operations):
             raise ValueError(
                 f"bound target fragment is not fully covered: {fragment_id}"
             )
+
+
+def _validate_executor_projection(plan: ExecutorLocalPlan) -> None:
+    """Require the exact ordered regions authorized for this participant."""
+    template = plan.template
+    if not template.operations or len(plan.operations) != len(template.operations):
+        raise ValueError("executor transfer count differs from template")
+    for side, actual, expected in (
+        ("source", plan.source_executors, template.source_executors),
+        ("target", plan.target_executors, template.target_executors),
+    ):
+        participants = {e.participant_id for e in actual}
+        if participants != {e.participant_id for e in expected} or (
+            side == template.side and participants != {template.participant_id}
+        ):
+            raise ValueError(f"executor {side} participants differ from template")
+    for bound, region in _strict_zip(plan.operations, template.operations):
+        if (
+            not isinstance(bound.source, BoundWeightFragment)
+            or bound.source.placement != region.source
+            or bound.target.placement != region.target
+            or bound.tensor_id != region.tensor_id
+            or bound.overlap_offset != region.overlap_offset
+            or bound.overlap_shape != region.overlap_shape
+            or bound.source_base_offset != region.source_base_offset
+            or bound.target_base_offset != region.target_base_offset
+            or bound.inner_bytes != region.inner_bytes
+            or bound.outer_loop_counts != region.outer_loop_counts
+            or bound.source_strides != region.source_strides
+            or bound.target_strides != region.target_strides
+        ):
+            raise ValueError("executor transfer region differs from template")
 
 
 def _is_complete_alias_group(
