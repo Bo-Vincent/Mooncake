@@ -89,7 +89,10 @@ from .te import (
 from .plan_cache import WeightTransferPlanCache
 from .inplace import InplaceWeightResharder
 
+from ._planner.template_wire import template_store
+
 __all__ = [
+    "template_store",
     "WeightTransferPlanCache",
     "InplaceWeightResharder",
     "BoundTiledCOOReadPlan",

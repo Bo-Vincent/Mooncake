@@ -328,7 +328,14 @@ a private job directory. This takes precedence over Ray. Keep the pickle
 files available until all workers finish, then remove the directory. A
 restarted worker reloads its slice. Missing or corrupt files fail the read.
 
-Without either transport, serialized plans are self-contained. Upgrade all
+For Mooncake Store, import `template_store` from `mooncake.reshard.weight`.
+Wrap the driver and each worker loop in `with template_store(client):`
+using a trusted Store client in each process. This takes precedence over
+the directory and Ray. Store holds only the plan, index and slices under
+`reshard/template/`. Keep them until all readers finish, then remove them.
+Weights still move directly through TE.
+
+Without a configured transport, serialized plans are self-contained. Upgrade all
 workers together before exchanging references. Set
 `MC_RESHARD_TRANSFER_TEMPLATE_CACHE_ENABLED=0` before binding to restore full
 binding and self-contained messages. In-flight references still require
