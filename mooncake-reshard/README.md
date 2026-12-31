@@ -309,6 +309,30 @@ Model parameter semantics, framework tensor layouts, packing policy, and
 serving lifecycle belong in the framework integration. They are not part of
 this model-independent entry point.
 
+## Reusing live transfer plans
+
+Reuse a `LogicalTransferPlan` while the layout stays the same. Each binding
+checks the current addresses, generation and leases. Store-backed transfers
+and custom region types keep the original binding path.
+
+With Ray initialized, the first bind publishes the full plan and indexes
+its operations by source and target. Later messages carry references and
+current bindings. The Sink loads its source slice and the Reader loads its
+target slice. Each process caches up to 64 slices and 64 indexes. Publishing
+both directions costs extra storage. Inspecting global fields such as
+`operations` loads the full plan, as do one-to-one transfers.
+
+For trusted workers sharing a filesystem, set `MC_RESHARD_TEMPLATE_DIR` to
+a private job directory. This takes precedence over Ray. Keep the pickle
+files available until all workers finish, then remove the directory. A
+restarted worker reloads its slice. Missing or corrupt files fail the read.
+
+Without either transport, serialized plans are self-contained. Upgrade all
+workers together before exchanging references. Set
+`MC_RESHARD_TRANSFER_TEMPLATE_CACHE_ENABLED=0` before binding to restore full
+binding and self-contained messages. In-flight references still require
+their original transport.
+
 ## Transfer Engine Execution
 
 `mooncake.reshard.transfer_engine` executes resource-neutral physical batches

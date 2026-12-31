@@ -10,13 +10,15 @@ import tempfile
 import threading
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, SupportsIndex
 
-from ..manifest import WeightRuntimeBindingManifest
+from ...contracts import ParticipantId
+from ..manifest import WeightRuntimeBindingManifest, WeightPlacementManifest
 from .._template import template_cache_enabled
 from .attestation import RuntimeBindingEvidence
 from .bound_contracts import TransferPlan
 from .contracts import LogicalTransferPlan
+from .executor_template import ExecutorSlice, ExecutorTemplate, project
 
 _publish_lock = threading.RLock()
 
@@ -32,30 +34,33 @@ def _directory() -> str:
     return os.environ.get("MC_RESHARD_TEMPLATE_DIR", "")
 
 
-def _publish_file(root: str, logical: LogicalTransferPlan) -> str:
-    payload = pickle.dumps(logical, protocol=5)
+def _publish_file(root: str, value: object, suffix: str = ".plan") -> str:
+    payload = pickle.dumps(value, protocol=5)
     key = hashlib.sha256(payload).hexdigest()
-    path = Path(root) / (key + ".plan")
+    path = Path(root) / (key + suffix)
     if not path.exists():
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
-            tmp = Path(stream.name)
-            try:
+        stream = tempfile.NamedTemporaryFile(dir=root, delete=False)
+        try:
+            with stream:
                 stream.write(payload)
-                stream.close()
-                os.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
+            os.replace(stream.name, path)
+        finally:
+            Path(stream.name).unlink(missing_ok=True)
     return key
+
+
+def _read(root: str, key: str, suffix: str) -> Any:
+    if not root or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError("invalid shared transfer template reference")
+    payload = (Path(root) / (key + suffix)).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != key:
+        raise ValueError("transfer template digest mismatch")
+    return pickle.loads(payload)
 
 
 @lru_cache(maxsize=64)
 def _load_file(root: str, key: str) -> LogicalTransferPlan:
-    if not root or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
-        raise ValueError("invalid shared transfer template reference")
-    payload = (Path(root) / (key + ".plan")).read_bytes()
-    if hashlib.sha256(payload).hexdigest() != key:
-        raise ValueError("transfer template digest mismatch")
-    return _validate_template(pickle.loads(payload))
+    return _validate_template(_read(root, key, ".plan"))
 
 
 @lru_cache(maxsize=64)
@@ -109,6 +114,17 @@ def attach_template(
         published = getattr(logical, "_published_template", None)
         if published is None or published[:2] != (kind, namespace):
             reference = _publish_file(root, logical) if root else ray.put(logical)
+            if len(logical.source_executors) > 1 or len(logical.target_executors) > 1:
+                pieces = {
+                    (part.side, part.participant_id): (
+                        _publish_file(root, part, ".part") if root else ray.put(part)
+                    )
+                    for part in project(logical)
+                }
+                index = (
+                    _publish_file(root, pieces, ".index") if root else ray.put(pieces)
+                )
+                reference = _Reference(reference, index)
             published = (kind, namespace, reference)
             object.__setattr__(logical, "_published_template", published)
     state = TemplateRound(
@@ -117,16 +133,114 @@ def attach_template(
     object.__setattr__(plan, "_template_round", (state, plan.__getstate__()))
 
 
+class _Reference(NamedTuple):
+    full: Any
+    index: Any
+
+
+@lru_cache(maxsize=64)
+def _index(root: str, ref: Any) -> dict[tuple[str, ParticipantId], Any]:
+    return _read(root, ref, ".index") if root else sys.modules["ray"].get(ref)
+
+
+@lru_cache(maxsize=64)
+def _load_local(
+    root: str, ref: Any, side: str, participant: ParticipantId
+) -> ExecutorSlice:
+    part = _read(root, ref, ".part") if root else sys.modules["ray"].get(ref)
+    if not isinstance(part, ExecutorSlice) or (part.side, part.participant_id) != (
+        side,
+        participant,
+    ):
+        raise ValueError("transfer slice identity mismatch")
+    object.__setattr__(part, "_checked_layout", [None] * len(part.operations))
+    return part
+
+
+class _PendingPlan(TransferPlan):
+    """The reader or sink supplies the local participant after deserialization."""
+
+    def __new__(cls, state: TemplateRound | None = None, **fields: Any) -> TransferPlan:
+        # dataclasses.replace supplies full fields, not a deferred round.
+        if state is None:
+            return TransferPlan(**fields)
+        return object.__new__(cls)
+
+    def __init__(self, state: TemplateRound | None = None, **fields: Any):
+        object.__setattr__(self, "_round", state)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in TransferPlan.__dataclass_fields__ or name == "_operation_views":
+            return getattr(self._full(), name)
+        return object.__getattribute__(self, name)
+
+    def _full(self) -> TransferPlan:
+        current = vars(self).get("_materialized")
+        if current is None:
+            current = _restore_all(self._round)
+            object.__setattr__(self, "_materialized", current)
+        return current
+
+    def __eq__(self, other: object) -> bool:
+        return self._full() == (
+            other._full() if isinstance(other, _PendingPlan) else other
+        )
+
+    def __reduce_ex__(self, protocol: SupportsIndex):
+        return restore_round, (self._round,)
+
+    _round: TemplateRound
+
+
+def for_executor(
+    plan: TransferPlan,
+    source: WeightPlacementManifest,
+    target: WeightPlacementManifest,
+    side: str,
+    participant: ParticipantId,
+) -> TransferPlan:
+    from .binding import bind_executor_template
+
+    if not isinstance(plan, _PendingPlan):
+        return plan
+    if not template_cache_enabled():
+        return plan._full()
+    state = plan._round
+    root = _directory() if state.kind == "file" else ""
+    refs = _index(root, state.reference.index)
+    ref = refs.get((side, participant))
+    if ref is None:
+        return plan._full()
+    part = _load_local(root, ref, side, participant)
+    if source.digest != part.source_digest or target.digest != part.target_digest:
+        raise ValueError("executor placement digest mismatch")
+    template = ExecutorTemplate(
+        **vars(part), source_placement=source, target_placement=target
+    )
+    return bind_executor_template(template, state.sources, state.targets)
+
+
 def restore_round(state: TemplateRound) -> TransferPlan:
+    if isinstance(state.reference, _Reference) and template_cache_enabled():
+        return _PendingPlan(state)
+    return _restore_all(state)
+
+
+def _restore_all(state: TemplateRound) -> TransferPlan:
     from .binding import _bind_runtime
 
+    ref = (
+        state.reference.full
+        if isinstance(state.reference, _Reference)
+        else state.reference
+    )
     if state.kind == "file":
         namespace = _directory()
-        logical = _load_file(namespace, state.reference)
+        logical = _load_file(namespace, ref)
     elif state.kind == "ray":
         ray: Any = sys.modules["ray"]
         namespace = str(ray.get_runtime_context().get_job_id())
-        logical = _load_ray(state.reference)
+        logical = _load_ray(ref)
     else:
         raise ValueError("unknown transfer template transport")
     object.__setattr__(

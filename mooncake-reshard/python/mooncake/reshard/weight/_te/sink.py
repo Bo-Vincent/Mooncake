@@ -20,6 +20,7 @@ from ..manifest import (
     WeightRuntimeBindingManifest,
 )
 from ..planner import BoundWeightFragment, LiveTransferOperation, TransferPlan
+from .._planner.template_wire import for_executor
 from .execution import (
     endpoint_receipt_totals,
     executor_requirements_for_operation_indices,
@@ -113,6 +114,13 @@ class MooncakeTransferEngineSink:
             (source_binding,),
             target_placement,
             target_bindings,
+        )
+        plan = for_executor(
+            plan,
+            source_placement,
+            target_placement,
+            "source",
+            source_binding.participant_id,
         )
         # This preflight is diagnostic only. The executor repeats validation
         # after framework guards return a freshly pinned binding snapshot.
