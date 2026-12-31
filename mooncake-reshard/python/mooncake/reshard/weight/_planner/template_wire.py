@@ -114,7 +114,13 @@ def attach_template(
         published = getattr(logical, "_published_template", None)
         if published is None or published[:2] != (kind, namespace):
             reference = _publish_file(root, logical) if root else ray.put(logical)
-            if len(logical.source_executors) > 1 or len(logical.target_executors) > 1:
+            # A slice cannot tell which fragments outside it the full plan uses.
+            all_sources_used = sum(
+                len(e.fragment_ids) for e in plan.source_executors
+            ) == sum(len(b.fragments) for b in sources)
+            if all_sources_used and (
+                len(logical.source_executors) > 1 or len(logical.target_executors) > 1
+            ):
                 pieces = {
                     (part.side, part.participant_id): (
                         _publish_file(root, part, ".part") if root else ray.put(part)
