@@ -635,6 +635,12 @@ def _bind_runtime(
             attestations=target_attestations,
         ),
     )
+    if lightweight:
+        from .template_wire import attach_template
+
+        attach_template(
+            plan, logical_plan, source_binding_values, target_binding_values
+        )
     return plan
 
 

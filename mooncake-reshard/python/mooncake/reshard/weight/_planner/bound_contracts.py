@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar, Optional, cast
+from typing import ClassVar, Optional, SupportsIndex, cast
 
 from ..._typing import TypeAlias
 from ...contracts import (
@@ -631,11 +631,21 @@ class TransferPlan:
             raise ValueError(f"{side} executor is not part of this transfer plan")
         return self._operation_views.operation_indices_for(executor, side)
 
+    def __reduce_ex__(self, protocol: SupportsIndex):
+        snapshot = getattr(self, "_template_round", None)
+        if snapshot is not None:
+            from .template_wire import restore_round
+
+            recipe, original = snapshot
+            if all(getattr(self, key) is value for key, value in original.items()):
+                return restore_round, (recipe,)
+        return super().__reduce_ex__(protocol)
+
     def __getstate__(self) -> dict[str, object]:
         return {
             name: value
             for name, value in self.__dict__.items()
-            if name != "_operation_views"
+            if name not in ("_operation_views", "_template_round")
         }
 
     def __setstate__(self, state: dict[str, object]) -> None:
