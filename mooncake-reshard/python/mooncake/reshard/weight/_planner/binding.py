@@ -9,6 +9,7 @@ from ...contracts import (
     RuntimeFragmentId,
     TensorId,
 )
+from .._template import template_cache_enabled
 from ..binding import _validate_runtime_binding_subset, validate_runtime_binding
 from ..manifest import (
     ParallelRank,
@@ -478,6 +479,28 @@ def bind_logical_transfer_plan(
     )
     _validate_logical_tensor_snapshots(logical_plan, authoritative_source_manifest)
     _validate_logical_fragment_snapshots(logical_plan, authoritative_source_manifest)
+    return _bind_runtime(
+        logical_plan,
+        target_bindings,
+        source_bindings,
+        authoritative_source_manifest,
+        lightweight=logical_plan.source_placement is not None
+        and template_cache_enabled()
+        and all(type(op) is TransferRegion for op in logical_plan.operations),
+        restoring=False,
+    )
+
+
+def _bind_runtime(
+    logical_plan: LogicalTransferPlan,
+    target_bindings: Sequence[WeightRuntimeBindingManifest],
+    source_bindings: Sequence[WeightRuntimeBindingManifest],
+    authoritative_source_manifest: StoredWeightManifest | None,
+    *,
+    lightweight: bool,
+    restoring: bool = True,
+) -> TransferPlan:
+    """Bind a checked template and validate the current runtime snapshots."""
     target_required = _required_participants(logical_plan.target_executors)
     source_required = _required_participants(logical_plan.source_executors)
     target_binding_by_id = _validated_bindings_by_placement_id(
@@ -520,6 +543,12 @@ def bind_logical_transfer_plan(
     )
 
     operations: list[ExecutableTransferOperation] = []
+    checked: list[tuple[object, ...] | None] = []
+    if lightweight:
+        checked = getattr(logical_plan, "_checked_layout", [])
+        if len(checked) != len(logical_plan.operations):
+            checked = [None] * len(logical_plan.operations)
+            object.__setattr__(logical_plan, "_checked_layout", checked)
     for operation in logical_plan.operations:
         placement_source = operation.source
         placement_target = operation.target
@@ -542,16 +571,27 @@ def bind_logical_transfer_plan(
             runtime_source = placement_source
         else:
             raise ValueError("logical transfer operation source is runtime-bound")
-        operations.append(_bind_operation(operation, runtime_source, runtime_target))
+        if lightweight and isinstance(runtime_source, BoundWeightFragment):
+            operations.append(
+                TransferRegion.bind_template(
+                    operation, checked, len(operations), runtime_source, runtime_target
+                )
+            )
+        else:
+            operations.append(
+                _bind_operation(operation, runtime_source, runtime_target)
+            )
 
     # Each logical tensor remains an explicit operation. A physical alias may
     # share an allocation only after the target-range validator proves the same
     # complete alias group and attested lease scope.
     bound_operations = tuple(operations)
-    _validate_target_physical_ranges(
-        bound_operations,
-        max_segment_checks=logical_plan.planning_limits.max_total_lowered_segments,
-    )
+    # Restored views are checked at the TransferPlan boundary below.
+    if not restoring or not lightweight:
+        _validate_target_physical_ranges(
+            bound_operations,
+            max_segment_checks=logical_plan.planning_limits.max_total_lowered_segments,
+        )
     target_binding_values = tuple(target_binding_by_id.values())
     source_binding_values = tuple(source_binding_by_id.values())
     source_placements: tuple[WeightPlacementManifest, ...] = ()
@@ -561,7 +601,7 @@ def bind_logical_transfer_plan(
             raise ValueError("source runtime bindings require a source placement")
         source_placements = (source_placement,)
 
-    return TransferPlan(
+    plan = TransferPlan(
         resource_id=logical_plan.resource_id,
         revision=logical_plan.revision,
         weight_generation=logical_plan.target_placement.weight_generation,
@@ -595,6 +635,7 @@ def bind_logical_transfer_plan(
             attestations=target_attestations,
         ),
     )
+    return plan
 
 
 def resolve_executor_plans(

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import repeat
 from math import prod
+from operator import is_
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -128,7 +129,63 @@ class TransferRegion(Generic[_SourceFragmentT, _TargetFragmentT]):
     source_strides: tuple[int, ...]
     target_strides: tuple[int, ...]
 
+    @staticmethod
+    def bind_template(
+        template: LogicalTransferOperation,
+        checked: list[tuple[object, ...] | None],
+        index: int,
+        source: BoundWeightFragment,
+        target: BoundWeightFragment,
+    ) -> ExecutableTransferOperation:
+        """Bind live fragments to the validated, address-free layout."""
+        if (
+            source.placement is not template.source
+            and source.placement != template.source
+        ) or (
+            target.placement is not template.target
+            and target.placement != template.target
+        ):
+            raise ValueError("live transfer fragments differ from template")
+        values = (
+            template.tensor_id,
+            template.overlap_offset,
+            template.overlap_shape,
+            template.source_base_offset,
+            template.target_base_offset,
+            template.inner_bytes,
+            template.outer_loop_counts,
+            template.source_strides,
+            template.target_strides,
+            template.source.tensor_id,
+            template.source.global_offset,
+            template.source.local_shape,
+            template.source.nbytes,
+            template.target.tensor_id,
+            template.target.global_offset,
+            template.target.local_shape,
+            template.target.nbytes,
+        )
+        # Equality would accept False in place of a zero offset.
+        previous = checked[index]
+        if (
+            type(previous) is not tuple
+            or len(previous) != len(values)
+            or not all(map(is_, previous, values))
+        ):
+            template._validate_template()
+            checked[index] = values
+        view = cast(ExecutableTransferOperation, object.__new__(TransferRegion))
+        fields = template.__dict__.copy()
+        fields["source"] = source
+        fields["target"] = target
+        object.__setattr__(view, "__dict__", fields)
+        view.validate_bounds()
+        return view
+
     def __post_init__(self) -> None:
+        self._validate_template(normalize=True)
+
+    def _validate_template(self, *, normalize: bool = False) -> None:
         for name in (
             "overlap_offset",
             "overlap_shape",
@@ -147,7 +204,10 @@ class TransferRegion(Generic[_SourceFragmentT, _TargetFragmentT]):
                 ) from error
             if any(type(item) is not int for item in normalized):
                 raise ValueError(f"transfer region {name} must contain integers")
-            object.__setattr__(self, name, normalized)
+            if normalize:
+                object.__setattr__(self, name, normalized)
+            elif type(value) is not tuple:
+                raise ValueError(f"transfer region {name} must be a tuple")
 
         if not self.tensor_id:
             raise ValueError("transfer region tensor_id must not be empty")
@@ -660,12 +720,14 @@ class LogicalTransferPlan:
         return {
             name: value
             for name, value in self.__dict__.items()
-            if name != "_operation_views"
+            if name
+            not in ("_operation_views", "_published_template", "_checked_layout")
         }
 
     def __setstate__(self, state: dict[str, object]) -> None:
         for name, value in state.items():
-            object.__setattr__(self, name, value)
+            if name not in ("_checked_layout", "_published_template"):
+                object.__setattr__(self, name, value)
         self.__post_init__()
 
 

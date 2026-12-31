@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import pickle
 import unittest
 from dataclasses import asdict, replace
+from unittest.mock import patch
 
 from mooncake.reshard.weight import (
     ParallelRank,
@@ -330,6 +333,67 @@ class PlacementPlannerTest(unittest.TestCase):
                 (other_binding,),
                 source_bindings=(source_binding(),),
             )
+
+    @patch.dict(os.environ)
+    def test_live_binding_reuses_address_free_operations(self):
+        from mooncake.reshard.weight._planner import binding
+
+        switch = "MC_RESHARD_TRANSFER_TEMPLATE_CACHE_ENABLED"
+        os.environ.pop(switch, None)
+        logical = plan_placement_transfer_to_local_target(
+            source_placement(), target_placement(), TARGET_PARTICIPANT_ID
+        )
+
+        def bind(address, generation):
+            return bind_logical_transfer_plan(
+                logical,
+                (target_binding(),),
+                source_bindings=(
+                    source_binding(address=address, generation=generation),
+                ),
+            )
+
+        with patch.object(
+            binding, "_bind_operation", wraps=binding._bind_operation
+        ) as full:
+            first = bind(0x1000, 3)
+            second = bind(0x2000, 4)
+            full.assert_not_called()
+            os.environ[switch] = "0"
+            fallback = bind(0x2000, 4)
+            full.assert_called_once()
+        self.assertEqual(first.operations[0].source.address, 0x1000)
+        self.assertEqual(second.operations[0].source.address, 0x2000)
+        self.assertEqual(second.operations[0].source.lease_generation, 4)
+        self.assertIs(
+            second.operations[0].overlap_shape, logical.operations[0].overlap_shape
+        )
+        self.assertEqual(fallback, second)
+
+    @patch.dict(os.environ, MC_RESHARD_TRANSFER_TEMPLATE_CACHE_ENABLED="1")
+    def test_warm_template_revalidates_changed_geometry(self):
+        logical = plan_placement_transfer_to_local_target(
+            source_placement(), target_placement(), TARGET_PARTICIPANT_ID
+        )
+
+        def bind():
+            return bind_logical_transfer_plan(
+                logical, (target_binding(),), source_bindings=(source_binding(),)
+            )
+
+        original = bind()
+        operation = logical.operations[0]
+        self.assertIn("_checked_layout", vars(logical))
+        restored = pickle.loads(pickle.dumps(logical))
+        self.assertNotIn("_checked_layout", vars(restored))
+        self.assertNotIn("_published_template", vars(restored))
+        # False compares equal to zero, but is not a valid byte offset.
+        object.__setattr__(operation, "target_base_offset", False)
+        with self.assertRaisesRegex(
+            ValueError, "target_base_offset must be an integer"
+        ):
+            bind()
+        self.assertIs(type(original.operations[0].target_base_offset), int)
 
 
 if __name__ == "__main__":
