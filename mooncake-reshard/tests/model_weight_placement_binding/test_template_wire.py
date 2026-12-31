@@ -183,6 +183,13 @@ def test_store_template_only(monkeypatch):
         pickle.loads(data)
     with template_store(store):
         assert pickle.loads(data).operations[0].source.address == 4 * 0x10000
-    store[next(iter(store))] = b"bad"
+    key = next(iter(store))
+    store.clear()
+    with (
+        template_store(store),
+        pytest.raises(ValueError, match="missing transfer template"),
+    ):
+        pickle.loads(data)
+    store[key] = b"bad"
     with template_store(store), pytest.raises(ValueError, match="digest mismatch"):
         pickle.loads(data)
