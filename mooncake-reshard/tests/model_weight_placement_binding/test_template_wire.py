@@ -158,3 +158,31 @@ def test_ray_template_has_one_publication_and_one_load_per_worker(monkeypatch):
         assert len(objects) == 1
     finally:
         _load_ray.cache_clear()
+
+
+def test_store_template_only(monkeypatch):
+    from mooncake.reshard.weight import template_store
+
+    monkeypatch.setenv("MC_RESHARD_TRANSFER_TEMPLATE_CACHE_ENABLED", "1")
+
+    class Store(dict):
+        def put(self, key, value):
+            self[key] = value
+            return 0
+
+    store = Store()
+    logical = _logical()
+    with template_store(store):
+        for generation in (3, 4):
+            data = pickle.dumps(_bind(logical, generation))
+            assert (
+                pickle.loads(data).operations[0].source.address == generation * 0x10000
+            )
+    assert len(store) == 1
+    with pytest.raises(ValueError, match="template store"):
+        pickle.loads(data)
+    with template_store(store):
+        assert pickle.loads(data).operations[0].source.address == 4 * 0x10000
+    store[next(iter(store))] = b"bad"
+    with template_store(store), pytest.raises(ValueError, match="digest mismatch"):
+        pickle.loads(data)

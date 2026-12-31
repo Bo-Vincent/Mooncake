@@ -8,9 +8,11 @@ import pickle
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, NamedTuple, SupportsIndex
+from typing import Any, Generator, NamedTuple, SupportsIndex
 
 from ...contracts import ParticipantId
 from ..manifest import WeightRuntimeBindingManifest, WeightPlacementManifest
@@ -21,6 +23,39 @@ from .contracts import LogicalTransferPlan
 from .executor_template import ExecutorSlice, ExecutorTemplate, project
 
 _publish_lock = threading.RLock()
+
+
+class _StoreRoot:
+    def __init__(self, client: Any):
+        self.client = client
+
+
+_store: ContextVar[_StoreRoot | None] = ContextVar("template_store", default=None)
+
+
+@contextmanager
+def template_store(client: Any) -> Generator[None, None, None]:
+    """Use a trusted Mooncake Store client for static templates in this context.
+
+    Enter on both the driver and executors. Keep the client alive for the job.
+    The caller owns the client and the lifetime of the published objects.
+    """
+    root = _StoreRoot(client)
+    token = _store.set(root)
+    try:
+        yield
+    finally:
+        _store.reset(token)
+        root.client = None
+
+
+def _root(kind: str) -> str | _StoreRoot:
+    if kind == "store":
+        root = _store.get()
+        if root is None:
+            raise ValueError("missing template store context")
+        return root
+    return _directory() if kind == "file" else ""
 
 
 class TemplateRound(NamedTuple):
@@ -34,9 +69,16 @@ def _directory() -> str:
     return os.environ.get("MC_RESHARD_TEMPLATE_DIR", "")
 
 
-def _publish_file(root: str, value: object, suffix: str = ".plan") -> str:
+def _publish_shared(
+    root: str | _StoreRoot, value: object, suffix: str = ".plan"
+) -> str:
     payload = pickle.dumps(value, protocol=5)
     key = hashlib.sha256(payload).hexdigest()
+    if isinstance(root, _StoreRoot):
+        name = "reshard/template/" + key + suffix
+        if root.client.put(name, payload) != 0 and root.client.get(name) != payload:
+            raise RuntimeError("failed to publish transfer template")
+        return key
     path = Path(root) / (key + suffix)
     if not path.exists():
         stream = tempfile.NamedTemporaryFile(dir=root, delete=False)
@@ -49,17 +91,22 @@ def _publish_file(root: str, value: object, suffix: str = ".plan") -> str:
     return key
 
 
-def _read(root: str, key: str, suffix: str) -> Any:
+def _read(root: str | _StoreRoot, key: str, suffix: str) -> Any:
     if not root or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
         raise ValueError("invalid shared transfer template reference")
-    payload = (Path(root) / (key + suffix)).read_bytes()
+    if isinstance(root, _StoreRoot):
+        payload = root.client.get("reshard/template/" + key + suffix)
+        if not payload:
+            raise ValueError("missing transfer template")
+    else:
+        payload = (Path(root) / (key + suffix)).read_bytes()
     if hashlib.sha256(payload).hexdigest() != key:
         raise ValueError("transfer template digest mismatch")
     return pickle.loads(payload)
 
 
 @lru_cache(maxsize=64)
-def _load_file(root: str, key: str) -> LogicalTransferPlan:
+def _load_file(root: str | _StoreRoot, key: str) -> LogicalTransferPlan:
     return _validate_template(_read(root, key, ".plan"))
 
 
@@ -104,25 +151,25 @@ def attach_template(
     sources: tuple[WeightRuntimeBindingManifest, ...],
     targets: tuple[WeightRuntimeBindingManifest, ...],
 ) -> None:
-    root = _directory()
+    root = _store.get() or _directory()
     ray: Any = sys.modules.get("ray")
     if not root and (ray is None or not ray.is_initialized()):
         return
-    kind = "file" if root else "ray"
+    kind = "store" if isinstance(root, _StoreRoot) else "file" if root else "ray"
     namespace = root or str(ray.get_runtime_context().get_job_id())
     with _publish_lock:
         published = getattr(logical, "_published_template", None)
         if published is None or published[:2] != (kind, namespace):
-            reference = _publish_file(root, logical) if root else ray.put(logical)
+            reference = _publish_shared(root, logical) if root else ray.put(logical)
             if len(logical.source_executors) > 1 or len(logical.target_executors) > 1:
                 pieces = {
                     (part.side, part.participant_id): (
-                        _publish_file(root, part, ".part") if root else ray.put(part)
+                        _publish_shared(root, part, ".part") if root else ray.put(part)
                     )
                     for part in project(logical)
                 }
                 index = (
-                    _publish_file(root, pieces, ".index") if root else ray.put(pieces)
+                    _publish_shared(root, pieces, ".index") if root else ray.put(pieces)
                 )
                 reference = _Reference(reference, index)
             published = (kind, namespace, reference)
@@ -139,13 +186,13 @@ class _Reference(NamedTuple):
 
 
 @lru_cache(maxsize=64)
-def _index(root: str, ref: Any) -> dict[tuple[str, ParticipantId], Any]:
+def _index(root: str | _StoreRoot, ref: Any) -> dict[tuple[str, ParticipantId], Any]:
     return _read(root, ref, ".index") if root else sys.modules["ray"].get(ref)
 
 
 @lru_cache(maxsize=64)
 def _load_local(
-    root: str, ref: Any, side: str, participant: ParticipantId
+    root: str | _StoreRoot, ref: Any, side: str, participant: ParticipantId
 ) -> ExecutorSlice:
     part = _read(root, ref, ".part") if root else sys.modules["ray"].get(ref)
     if not isinstance(part, ExecutorSlice) or (part.side, part.participant_id) != (
@@ -206,7 +253,7 @@ def for_executor(
     if not template_cache_enabled():
         return plan._full()
     state = plan._round
-    root = _directory() if state.kind == "file" else ""
+    root = _root(state.kind)
     refs = _index(root, state.reference.index)
     ref = refs.get((side, participant))
     if ref is None:
@@ -234,8 +281,8 @@ def _restore_all(state: TemplateRound) -> TransferPlan:
         if isinstance(state.reference, _Reference)
         else state.reference
     )
-    if state.kind == "file":
-        namespace = _directory()
+    if state.kind in ("file", "store"):
+        namespace = _root(state.kind)
         logical = _load_file(namespace, ref)
     elif state.kind == "ray":
         ray: Any = sys.modules["ray"]

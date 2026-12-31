@@ -6,6 +6,7 @@ import pytest
 from mooncake.reshard.weight import (
     SplitAxis,
     TensorDescriptor,
+    template_store,
     bind_logical_transfer_plan,
     plan_placement_transfer,
 )
@@ -74,6 +75,20 @@ def test_executor_local_preserves_column_slices(
     first = template_wire._load_local.cache_info()
     assert submit() == expected
     assert template_wire._load_local.cache_info().hits > first.hits
+    assert template_wire._load_file.cache_info() == full
+
+    class Store(dict):
+        def put(self, key, value):
+            self[key] = value
+            return 0
+
+    store = Store()
+    with template_store(store):
+        assert submit() == expected
+        assert len(store) == source_tp + target_tp + 2
+        store.clear()
+        assert submit() == expected
+        assert not store
     assert template_wire._load_file.cache_info() == full
 
 
