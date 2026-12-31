@@ -8,7 +8,18 @@ import pytest
 from mooncake.reshard.weight import plan_placement_transfer
 from mooncake.reshard.weight._planner.binding import bind_executor_template
 from mooncake.reshard.weight._planner.executor_template import ExecutorTemplate, project
-from model_weight_te.helpers import manifests
+from mooncake.reshard.weight.te import MooncakeTransferEngineReader
+from model_weight_planner.helpers import (
+    combine_runtime_inputs,
+    plan_transfer_to_local_target,
+)
+from model_weight_te.helpers import (
+    FakeTransferEngine,
+    RuntimeInputs,
+    execute_reader,
+    manifests,
+    registration_leases,
+)
 
 
 def test_source_projection_checks_bindings_outside_its_operations():
@@ -64,3 +75,41 @@ def test_source_projection_rejects_a_different_transfer_order():
     assert len(local.operations) == 2
     with pytest.raises(ValueError, match="region differs from template"):
         replace(local, operations=local.operations[::-1])
+
+
+def test_local_reader_ignores_unused_source_storage(tmp_path, monkeypatch):
+    monkeypatch.setenv("MC_RESHARD_TEMPLATE_DIR", str(tmp_path))
+    monkeypatch.setenv("MC_RESHARD_TRANSFER_TEMPLATE_CACHE_ENABLED", "1")
+    selected = manifests(2, "source", 0x10000)
+    unused = manifests(
+        2,
+        "unused",
+        0x40000,
+        tensor=replace(selected.placement.tensors[0], tensor_id="other"),
+    )
+    sources = combine_runtime_inputs(selected, unused)
+    targets = manifests(1, "target", 0x40010)
+    binding = targets.bindings[0]
+    # The target shares a storage allocation with an unselected source tensor.
+    fragment = replace(
+        binding.fragments[0],
+        worker_id="unused-t0",
+        endpoint="unused-t0:12345",
+        storage_address=0x40000,
+        storage_offset_bytes=16,
+        storage_nbytes=32,
+    )
+    target = replace(
+        binding, instance_id=sources.bindings[0].instance_id, fragments=(fragment,)
+    )
+    targets = RuntimeInputs(targets.placement, (target,))
+    plan = plan_transfer_to_local_target(sources, targets)
+    engine = FakeTransferEngine()
+    execute_reader(
+        MooncakeTransferEngineReader(engine),
+        pickle.loads(pickle.dumps(plan)),
+        sources,
+        targets,
+        source_registrations=registration_leases(sources),
+    )
+    assert sum(sum(call[3]) for call in engine.calls) == fragment.nbytes

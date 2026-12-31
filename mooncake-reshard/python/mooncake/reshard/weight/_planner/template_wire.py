@@ -161,7 +161,13 @@ def attach_template(
         published = getattr(logical, "_published_template", None)
         if published is None or published[:2] != (kind, namespace):
             reference = _publish_shared(root, logical) if root else ray.put(logical)
-            if len(logical.source_executors) > 1 or len(logical.target_executors) > 1:
+            # A slice cannot tell which fragments outside it the full plan uses.
+            all_sources_used = sum(
+                len(e.fragment_ids) for e in plan.source_executors
+            ) == sum(len(b.fragments) for b in sources)
+            if all_sources_used and (
+                len(logical.source_executors) > 1 or len(logical.target_executors) > 1
+            ):
                 pieces = {
                     (part.side, part.participant_id): (
                         _publish_shared(root, part, ".part") if root else ray.put(part)
@@ -232,6 +238,9 @@ class _PendingPlan(TransferPlan):
         return self._full() == (
             other._full() if isinstance(other, _PendingPlan) else other
         )
+
+    def __hash__(self) -> int:
+        return hash(self._full())
 
     def __reduce_ex__(self, protocol: SupportsIndex):
         return restore_round, (self._round,)

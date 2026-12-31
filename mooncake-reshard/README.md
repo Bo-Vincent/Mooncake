@@ -318,9 +318,10 @@ and custom region types keep the original binding path.
 With Ray initialized, the first bind publishes the full plan and indexes
 its operations by source and target. Later messages carry references and
 current bindings. The Sink loads its source slice and the Reader loads its
-target slice. Each process caches up to 64 slices and 64 indexes. Publishing
-both directions costs extra storage. Inspecting global fields such as
-`operations` loads the full plan, as do one-to-one transfers.
+target slice. Each process caches up to 64 slices and 64 indexes.
+One-to-one transfers and bindings with unused source fragments load the
+full plan. Accessing a global
+field such as `operations` also loads it.
 
 For trusted workers sharing a filesystem, set `MC_RESHARD_TEMPLATE_DIR` to
 a private job directory. This takes precedence over Ray. Keep the pickle

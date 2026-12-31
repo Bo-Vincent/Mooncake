@@ -113,6 +113,7 @@ def test_explicit_global_inspection_and_forwarding(shared_plan):
     assert template_wire._load_file.cache_info() == before
     assert replace(forwarded) == plan
     assert forwarded.operations == plan.operations
+    assert pickle.loads(pickle.dumps({plan: 1}))[plan] == 1
     assert forwarded.total_bytes == plan.total_bytes
     assert forwarded.source_executors == plan.source_executors
     assert template_wire._load_file.cache_info().misses == before.misses + 1
